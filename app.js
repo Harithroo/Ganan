@@ -155,6 +155,7 @@ const app = {
     expenses: [],
     conversions: [],
     balances: {},
+    expandedBalances: {},
     editingIndex: null,
     smartSettlement: true,
     collectorPerson: null,
@@ -2432,12 +2433,18 @@ const app = {
         const rows = this.expenses
             .map((expense, index) => {
                 const beneficiaries = expense.for.join(', ');
+                const count = expense.for.length;
+                const perShare = count > 0 ? (Number(expense.amount) || 0) / count : 0;
+                const shareNote =
+                    count > 0
+                        ? `<div class="text-muted text-small">${currencyFormatter.format(perShare)} each × ${count}</div>`
+                        : '';
                 return `
                     <tr>
                         <td data-label="Payer:">${this.escape(expense.payer)}</td>
                         <td data-label="Amount:">${this.renderExpenseAmountCell(expense)}</td>
                         <td data-label="Description:">${this.escape(expense.description)}</td>
-                        <td data-label="For:">${this.escape(beneficiaries)}</td>
+                        <td data-label="For:">${this.escape(beneficiaries)}${shareNote}</td>
                         <td data-label="">
                             <div class="btn-group">
                                 <button class="btn-edit" data-idx="${index}" type="button">Edit</button>
@@ -2505,6 +2512,61 @@ const app = {
         this.resetExpenseForm();
     },
 
+    getBalanceBreakdown(person) {
+        const paid = [];
+        const shares = [];
+        let paidTotal = 0;
+        let sharesTotal = 0;
+
+        this.expenses.forEach((expense) => {
+            if (!Array.isArray(expense.for) || expense.for.length === 0) return;
+            const amount = Number(expense.amount) || 0;
+            const description = expense.description || 'Expense';
+
+            if (expense.payer === person) {
+                paidTotal += amount;
+                paid.push({ description, amount });
+            }
+
+            if (expense.for.includes(person)) {
+                const share = amount / expense.for.length;
+                sharesTotal += share;
+                shares.push({ description, amount, count: expense.for.length, share });
+            }
+        });
+
+        return { paid, shares, paidTotal, sharesTotal, net: paidTotal - sharesTotal };
+    },
+
+    renderBalanceBreakdown(person) {
+        const { paid, shares, paidTotal, sharesTotal, net } = this.getBalanceBreakdown(person);
+        const fmt = (value) => currencyFormatter.format(value);
+
+        const paidLines = paid
+            .map((item) => `<li><span>Paid: ${this.escape(item.description)}</span><span>+${fmt(item.amount)}</span></li>`)
+            .join('');
+        const shareLines = shares
+            .map(
+                (item) =>
+                    `<li><span>Share: ${this.escape(item.description)} (${fmt(item.amount)} ÷ ${item.count})</span><span>−${fmt(
+                        item.share
+                    )}</span></li>`
+            )
+            .join('');
+
+        const netStatus = net > EPSILON ? 'owed' : net < -EPSILON ? 'owes' : 'settled';
+        return `
+            <ul class="balance-breakdown">
+                ${paidLines || '<li class="text-muted">Paid nothing</li>'}
+                ${shareLines || '<li class="text-muted">No shares</li>'}
+                <li class="balance-breakdown-net">
+                    <span>Net: ${fmt(paidTotal)} − ${fmt(sharesTotal)}</span>
+                    <span>${net >= 0 ? '+' : '−'}${fmt(Math.abs(net))} (${netStatus})</span>
+                </li>
+            </ul>
+        `;
+    },
+
     renderBalances() {
         const balances = this.calculateBalances();
         const displayableBalances = Object.entries(balances)
@@ -2520,11 +2582,15 @@ const app = {
             .map(([person, balance]) => {
                 const status = balance > 0 ? 'owed' : 'owes';
                 const cssClass = balance > 0 ? 'balance-positive' : 'balance-negative';
+                const openAttr = this.expandedBalances[person] ? ' open' : '';
                 return `
-                    <div class="balance-item ${cssClass}">
-                        <span class="balance-person">${this.escape(person)}</span>
-                        <span class="balance-amount">${status} ${currencyFormatter.format(Math.abs(balance))}</span>
-                    </div>
+                    <details class="balance-item ${cssClass}" data-person="${this.escape(person)}"${openAttr}>
+                        <summary>
+                            <span class="balance-person">${this.escape(person)}</span>
+                            <span class="balance-amount">${status} ${currencyFormatter.format(Math.abs(balance))}</span>
+                        </summary>
+                        ${this.renderBalanceBreakdown(person)}
+                    </details>
                 `;
             })
             .join('');
@@ -2774,6 +2840,22 @@ document.addEventListener('DOMContentLoaded', () => {
             alert(error?.message || 'Member action failed.');
         }
     });
+
+    app.elements.balancesContainer.addEventListener(
+        'toggle',
+        (event) => {
+            const details = event.target;
+            if (!details || !details.classList || !details.classList.contains('balance-item')) return;
+            const person = details.getAttribute('data-person');
+            if (!person) return;
+            if (details.open) {
+                app.expandedBalances[person] = true;
+            } else {
+                delete app.expandedBalances[person];
+            }
+        },
+        true
+    );
 
     app.elements.expenseListContainer.addEventListener('click', (event) => {
         const editBtn = event.target.closest('.btn-edit');

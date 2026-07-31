@@ -610,10 +610,51 @@ details summary {
     border: 1px solid var(--border);
 }
 
-.balance-item {
+.balance-item > summary {
     display: flex;
     justify-content: space-between;
     align-items: center;
+    font-weight: 700;
+    cursor: pointer;
+    list-style: none;
+    gap: 8px;
+}
+
+.balance-item > summary::-webkit-details-marker {
+    display: none;
+}
+
+.balance-item > summary::after {
+    content: '▸';
+    font-weight: 400;
+    opacity: 0.6;
+    margin-left: 4px;
+}
+
+.balance-item[open] > summary::after {
+    content: '▾';
+}
+
+.balance-breakdown {
+    list-style: none;
+    margin: 10px 0 0;
+    padding: 10px 0 0;
+    border-top: 1px dashed var(--border);
+    font-weight: 400;
+    font-size: 0.9rem;
+}
+
+.balance-breakdown li {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 3px 0;
+}
+
+.balance-breakdown-net {
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border);
     font-weight: 700;
 }
 
