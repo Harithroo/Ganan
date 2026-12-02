@@ -10,17 +10,36 @@ service cloud.firestore {
         && request.auth.uid in get(/databases/$(database)/documents/sessions/$(sessionId)).data.memberIds;
     }
 
+    function ownerUnchanged() {
+      return !('ownerId' in resource.data)
+        || request.resource.data.ownerId == resource.data.ownerId;
+    }
+
+    // A non-member joining through an invite link may only add themselves to
+    // memberIds, set their member profile, and add their name to data.people.
+    function isJoiningViaInvite() {
+      return request.auth.uid in request.resource.data.memberIds
+        && request.resource.data.memberIds.removeAll([request.auth.uid]).toSet() == resource.data.memberIds.toSet()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'memberProfiles', 'updatedAt', 'data'])
+        && request.resource.data.data.diff(resource.data.data).affectedKeys().hasOnly(['people']);
+    }
+
     match /users/{userId} {
       allow read, write: if isSignedIn() && request.auth.uid == userId;
     }
 
     match /sessions/{sessionId} {
       allow create: if isSignedIn()
-        && request.auth.uid in request.resource.data.memberIds;
+        && request.auth.uid in request.resource.data.memberIds
+        && request.resource.data.ownerId == request.auth.uid;
+      // Any signed-in user may read a session by id so invite links can be resolved.
       allow read: if isSignedIn();
-      allow update: if isSessionMember(sessionId)
-        || (isSignedIn() && request.auth.uid in request.resource.data.memberIds);
-      allow delete: if isSessionMember(sessionId);
+      allow update: if isSignedIn()
+        && ownerUnchanged()
+        && (request.auth.uid in resource.data.memberIds || isJoiningViaInvite());
+      allow delete: if isSignedIn()
+        && (resource.data.ownerId == request.auth.uid
+          || (!('ownerId' in resource.data) && request.auth.uid in resource.data.memberIds));
     }
 
     match /people/{personId} {

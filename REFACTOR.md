@@ -9,6 +9,14 @@ This document tracks the UI and structure refactor that moved the app from a sta
 - Preserved existing domain logic while improving flow and discoverability
 - Added mobile menu behavior and active state handling
 
+## Mobile-first revamp
+- Bottom tab bar (Home, Expenses, Add, Balances, More) on phones; the same buttons form a sidebar on desktop. Each `data-page` button exists exactly once in the DOM.
+- Secondary pages (Settle up, People, Conversions, Sessions, Account) live in the "More" sheet.
+- Sign-in moved to its own Account page; a global `[hidden] { display: none !important }` rule guarantees hidden views stay hidden.
+- Tables replaced with cards; `alert()` replaced with toasts (`toast()`); native `confirm()`/`prompt()` kept for destructive actions and renames.
+- Hash-based history so the browser/Android back button navigates between pages.
+- Expenses are edited/deleted by id instead of list index.
+
 ## Stability Considerations
 - Core calculation and persistence logic remained in `app.js`
 - Render pipeline remained centralized to avoid divergent page state

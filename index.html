@@ -2,7 +2,12 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#0f766e" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#0b1416" media="(prefers-color-scheme: dark)">
+    <meta name="description" content="Track shared costs, split fairly, and settle with fewer transfers.">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
     <title>Ganan - Group Expense Splitter</title>
     <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
     <link rel="apple-touch-icon" href="icons/icon-192.png">
@@ -13,337 +18,535 @@
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <nav class="navbar" aria-label="Primary navigation">
-        <div class="nav-brand">
-            <button class="nav-btn brand-btn" data-page="home" type="button">Ganan</button>
-            <span id="storageModeBadge" class="mode-badge mode-badge-local" aria-live="polite">Local</span>
-        </div>
-        <button class="hamburger" id="hamburger" type="button" aria-label="Toggle navigation menu" aria-controls="navMenu" aria-expanded="false">
-            <span></span>
-            <span></span>
-            <span></span>
+    <!-- Icon sprite -->
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+        <defs>
+            <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/></symbol>
+            <symbol id="i-receipt" viewBox="0 0 24 24"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6M9 16h3"/></symbol>
+            <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+            <symbol id="i-scale" viewBox="0 0 24 24"><path d="M12 3v18M7 21h10M4 7h16"/><path d="m7 7-3 7a3 3 0 0 0 6 0zM17 7l-3 7a3 3 0 0 0 6 0z"/></symbol>
+            <symbol id="i-swap" viewBox="0 0 24 24"><path d="M4 8h15l-4-4M20 16H5l4 4"/></symbol>
+            <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14.2A6.5 6.5 0 0 1 21.5 20"/></symbol>
+            <symbol id="i-coins" viewBox="0 0 24 24"><circle cx="9" cy="9" r="6"/><path d="M15.4 9.6A6 6 0 1 1 9.6 15.4"/></symbol>
+            <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2h8.5A1.5 1.5 0 0 1 21 8.5v10a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z"/></symbol>
+            <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
+            <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="19" cy="12" r="1.4" fill="currentColor"/></symbol>
+            <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="m14 6 4 4"/></symbol>
+            <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
+            <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+            <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+            <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 15V3M7 8l5-5 5 5"/><path d="M5 13v7h14v-7"/></symbol>
+            <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></symbol>
+            <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 18a4.5 4.5 0 1 1 .6-9 6 6 0 0 1 11.4 2.2A3.5 3.5 0 0 1 18 18z"/></symbol>
+            <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+            <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+            <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+            <symbol id="i-logout" viewBox="0 0 24 24"><path d="M14 4h5v16h-5M10 8l-4 4 4 4M6 12h11"/></symbol>
+            <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></symbol>
+            <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7"/></symbol>
+        </defs>
+    </svg>
+
+    <header class="topbar">
+        <button class="brand" data-goto="home" type="button" aria-label="Ganan home">
+            <span class="brand-mark" aria-hidden="true">G</span>
+            <span class="brand-name">Ganan</span>
         </button>
-        <div class="nav-items" id="navMenu">
-            <button class="nav-btn" data-page="sessions" type="button">Sessions</button>
-            <button class="nav-btn" data-page="people" type="button">People</button>
-            <button class="nav-btn" data-page="add-expense" type="button">Add Expense</button>
-            <button class="nav-btn" data-page="conversions" type="button">Conversions</button>
-            <button class="nav-btn" data-page="expenses" type="button">Expenses</button>
-            <button class="nav-btn" data-page="balances" type="button">Balances</button>
-            <button class="nav-btn" data-page="settlements" type="button">Settlements</button>
+        <button class="session-chip" id="sessionChip" data-goto="sessions" type="button" aria-label="Switch session">
+            <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>
+            <span id="sessionChipName" class="session-chip-name">Default</span>
+            <svg class="icon icon-sm" aria-hidden="true"><use href="#i-down"/></svg>
+        </button>
+        <div class="topbar-right">
+            <span id="storageModeBadge" class="mode-badge mode-badge-local" aria-live="polite">Local</span>
+            <button class="avatar-btn" id="accountBtn" data-goto="account" type="button" aria-label="Account">
+                <span id="accountAvatar" class="avatar avatar-sm avatar-ghost" aria-hidden="true">
+                    <svg class="icon icon-sm"><use href="#i-user"/></svg>
+                </span>
+            </button>
         </div>
-    </nav>
+    </header>
 
-    <main class="container">
-        <section id="home" class="page active">
-            <h1>Ganan</h1>
-            <p class="subtitle">Group Expense Splitter</p>
-            <p class="welcome-text">Track shared costs, split fairly, and settle with fewer transfers.</p>
-            <div id="authCard" class="auth-card">
-                <p class="text-muted text-small" id="authStatusText">Sign in to sync sessions</p>
-                <div id="authSignedOutView">
+    <div class="layout">
+        <aside class="sidebar">
+            <nav class="tabbar" id="appNav" aria-label="Primary navigation">
+                <button class="nav-btn" data-page="home" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-home"/></svg><span>Home</span>
+                </button>
+                <button class="nav-btn" data-page="expenses" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-receipt"/></svg><span>Expenses</span>
+                </button>
+                <button class="nav-btn nav-add" data-page="add-expense" type="button" aria-label="Add expense">
+                    <span class="nav-add-circle"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></span><span>Add</span>
+                </button>
+                <button class="nav-btn" data-page="balances" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-scale"/></svg><span>Balances</span>
+                </button>
+                <button class="nav-btn nav-more" id="moreBtn" type="button" aria-haspopup="true" aria-controls="moreSheet" aria-expanded="false">
+                    <svg class="icon" aria-hidden="true"><use href="#i-more"/></svg><span>More</span>
+                </button>
+            </nav>
+
+            <div class="sheet-backdrop" id="moreBackdrop" hidden></div>
+            <div class="more-sheet" id="moreSheet" aria-label="More pages">
+                <div class="sheet-handle" aria-hidden="true"></div>
+                <button class="nav-btn" data-page="settlements" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-swap"/></svg><span>Settle up</span>
+                </button>
+                <button class="nav-btn" data-page="people" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-users"/></svg><span>People</span>
+                </button>
+                <button class="nav-btn" data-page="conversions" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-coins"/></svg><span>Conversions</span>
+                </button>
+                <button class="nav-btn" data-page="sessions" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span>Sessions</span>
+                </button>
+                <button class="nav-btn" data-page="account" type="button">
+                    <svg class="icon" aria-hidden="true"><use href="#i-user"/></svg><span>Account</span>
+                </button>
+            </div>
+        </aside>
+
+        <main class="container" id="main">
+            <!-- HOME -->
+            <section id="home" class="page active" aria-labelledby="homeTitle">
+                <div class="hero">
+                    <p class="hero-eyebrow" id="homeSessionLabel">Current session</p>
+                    <h1 id="homeTitle" class="hero-title">Default</h1>
+                    <p class="hero-total-label">Total spent</p>
+                    <p class="hero-total" id="statTotal">LKR 0.00</p>
+                    <div class="hero-stats" id="homeStats" aria-label="Summary">
+                        <button class="hero-stat" data-goto="people" type="button">
+                            <span class="hero-stat-value" id="statPeople">0</span>
+                            <span class="hero-stat-label">People</span>
+                        </button>
+                        <button class="hero-stat" data-goto="expenses" type="button">
+                            <span class="hero-stat-value" id="statExpenses">0</span>
+                            <span class="hero-stat-label">Expenses</span>
+                        </button>
+                        <button class="hero-stat" data-goto="settlements" type="button">
+                            <span class="hero-stat-value" id="statSettlements">0</span>
+                            <span class="hero-stat-label">To settle</span>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="sync-banner" id="syncBanner" hidden>
+                    <svg class="icon" aria-hidden="true"><use href="#i-cloud"/></svg>
+                    <div class="sync-banner-text">
+                        <strong>Saved on this device only</strong>
+                        <span>Sign in to sync across devices and share with friends.</span>
+                    </div>
+                    <button class="btn btn-sm btn-primary" data-goto="account" type="button">Sign in</button>
+                </div>
+
+                <div class="card" id="onboardingCard" hidden>
+                    <h2 class="card-title">Get started</h2>
+                    <ol class="steps">
+                        <li class="step" id="stepPeople">
+                            <span class="step-dot"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-check"/></svg></span>
+                            <div class="step-body">
+                                <strong>Add the people in your group</strong>
+                                <span class="text-muted text-small">At least two people to split costs.</span>
+                            </div>
+                            <button class="btn btn-sm btn-secondary" data-goto="people" type="button">Add</button>
+                        </li>
+                        <li class="step" id="stepExpense">
+                            <span class="step-dot"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-check"/></svg></span>
+                            <div class="step-body">
+                                <strong>Log your first expense</strong>
+                                <span class="text-muted text-small">Who paid, how much, and for whom.</span>
+                            </div>
+                            <button class="btn btn-sm btn-secondary" data-goto="add-expense" type="button">Add</button>
+                        </li>
+                        <li class="step" id="stepSettle">
+                            <span class="step-dot"><svg class="icon icon-sm" aria-hidden="true"><use href="#i-check"/></svg></span>
+                            <div class="step-body">
+                                <strong>Settle up</strong>
+                                <span class="text-muted text-small">See the fewest transfers to square everyone.</span>
+                            </div>
+                            <button class="btn btn-sm btn-secondary" data-goto="settlements" type="button">View</button>
+                        </li>
+                    </ol>
+                </div>
+
+                <div class="card" id="homeSettleCard" hidden>
+                    <div class="card-head">
+                        <h2 class="card-title">Settle up</h2>
+                        <button class="link-btn" data-goto="settlements" type="button">See all</button>
+                    </div>
+                    <div id="homeSettlePreview"></div>
+                </div>
+
+                <div class="card" id="homeRecentCard" hidden>
+                    <div class="card-head">
+                        <h2 class="card-title">Recent expenses</h2>
+                        <button class="link-btn" data-goto="expenses" type="button">See all</button>
+                    </div>
+                    <div id="homeRecentList"></div>
+                </div>
+            </section>
+
+            <!-- ACCOUNT -->
+            <section id="account" class="page" aria-labelledby="accountTitle">
+                <div class="page-head">
+                    <h2 id="accountTitle">Account</h2>
+                </div>
+                <div id="authCard" class="card auth-card">
+                    <p class="text-muted text-small" id="authStatusText" aria-live="polite">Sign in to sync sessions</p>
+
+                    <form id="authSignedOutView" class="auth-form" novalidate>
+                        <div class="form-group">
+                            <label for="authEmailInput">Email</label>
+                            <input type="email" id="authEmailInput" placeholder="you@example.com" autocomplete="username" inputmode="email" autocapitalize="off" spellcheck="false" enterkeyhint="next">
+                        </div>
+                        <div class="form-group">
+                            <label for="authPasswordInput">Password</label>
+                            <input type="password" id="authPasswordInput" placeholder="At least 6 characters" autocomplete="current-password" enterkeyhint="go">
+                        </div>
+                        <button id="loginBtn" type="submit" class="btn btn-primary btn-block">Log in</button>
+                        <button id="signupBtn" type="button" class="btn btn-secondary btn-block">Create account</button>
+                        <button id="forgotPasswordBtn" type="button" class="link-btn link-center">Forgot password?</button>
+                        <div class="or-divider"><span>or</span></div>
+                        <button id="googleLoginBtn" type="button" class="btn btn-outline btn-block btn-google">
+                            <span class="g-logo" aria-hidden="true">G</span> Continue with Google
+                        </button>
+                    </form>
+
+                    <div id="authSignedInView" class="auth-signed-in" hidden>
+                        <div class="account-row">
+                            <span class="avatar avatar-lg" id="authAvatar" aria-hidden="true">?</span>
+                            <div class="account-meta">
+                                <strong id="authUserText"></strong>
+                                <span class="text-muted text-small">Signed in</span>
+                            </div>
+                        </div>
+                        <div class="info-box">
+                            <p class="text-small"><strong>Have sessions from before you signed in?</strong> Upload them to your account. Already-uploaded ones are skipped.</p>
+                            <button id="uploadLocalSessionsBtn" type="button" class="btn btn-secondary btn-block">
+                                <svg class="icon" aria-hidden="true"><use href="#i-upload"/></svg> Upload Local Sessions
+                            </button>
+                        </div>
+                        <button id="logoutBtn" type="button" class="btn btn-outline-danger btn-block">
+                            <svg class="icon" aria-hidden="true"><use href="#i-logout"/></svg> Log out
+                        </button>
+                    </div>
+                </div>
+            </section>
+
+            <!-- PEOPLE -->
+            <section id="people" class="page" aria-labelledby="peopleTitle">
+                <div class="page-head">
+                    <h2 id="peopleTitle">People</h2>
+                    <span class="count-pill" id="peopleCount">0</span>
+                </div>
+                <div class="add-row">
+                    <input type="text" id="personInput" placeholder="Add a name" autocomplete="off" autocapitalize="words" enterkeyhint="done" aria-label="Person name" maxlength="60">
+                    <button id="addPersonBtn" class="btn btn-primary" type="button">
+                        <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span>Add</span>
+                    </button>
+                </div>
+                <ul id="peopleList" class="list"></ul>
+            </section>
+
+            <!-- SESSIONS -->
+            <section id="sessions" class="page" aria-labelledby="sessionsTitle">
+                <div class="page-head">
+                    <h2 id="sessionsTitle">Sessions</h2>
+                </div>
+
+                <div class="card">
                     <div class="form-group">
-                        <input type="email" id="authEmailInput" placeholder="Email" autocomplete="username">
+                        <label for="sessionSelect">Current session</label>
+                        <select id="sessionSelect"></select>
+                        <p class="hint" id="sessionMetaText">Sessions keep people, expenses, and conversions separate.</p>
                     </div>
+                    <div id="sessionSummaryContainer">
+                        <p class="empty-message">No session selected</p>
+                    </div>
+                </div>
+
+                <div class="card" id="inviteGroup" hidden>
+                    <h3 class="card-title">Invite friends</h3>
+                    <p class="hint">Anyone with this link can sign in and join this session.</p>
+                    <div class="input-with-action">
+                        <input type="text" id="inviteLinkInput" readonly aria-label="Invite link">
+                        <button id="copyInviteBtn" class="btn btn-secondary" type="button">
+                            <svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span>
+                        </button>
+                    </div>
+                    <button id="shareInviteBtn" class="btn btn-primary btn-block" type="button" hidden>
+                        <svg class="icon" aria-hidden="true"><use href="#i-share"/></svg> Share invite
+                    </button>
+                </div>
+
+                <div class="card" id="memberManagementGroup" hidden>
+                    <h3 class="card-title">Members</h3>
+                    <div id="memberListContainer">
+                        <p class="empty-message">No members found</p>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <h3 class="card-title">New session</h3>
+                    <div class="add-row">
+                        <input type="text" id="newSessionNameInput" placeholder="e.g., Malaysia Trip" autocomplete="off" autocapitalize="words" enterkeyhint="done" aria-label="New session name" maxlength="80">
+                        <button id="createSessionBtn" class="btn btn-primary" type="button">Create</button>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <h3 class="card-title">Rename this session</h3>
+                    <div class="add-row">
+                        <input type="text" id="renameSessionNameInput" placeholder="New name" autocomplete="off" autocapitalize="words" enterkeyhint="done" aria-label="Rename session" maxlength="80">
+                        <button id="renameSessionBtn" class="btn btn-secondary" type="button">Rename</button>
+                    </div>
+                </div>
+
+                <div class="card danger-zone">
+                    <h3 class="card-title">Danger zone</h3>
+                    <button id="clearAllBtn" class="btn btn-outline-danger btn-block" type="button">Clear session data</button>
+                    <button id="leaveSessionBtn" class="btn btn-outline-danger btn-block" type="button" hidden>Leave session</button>
+                    <button id="deleteSessionBtn" class="btn btn-danger btn-block" type="button">Delete session</button>
+                </div>
+            </section>
+
+            <!-- ADD EXPENSE -->
+            <section id="add-expense" class="page" aria-labelledby="expenseFormTitle">
+                <div class="page-head">
+                    <h2 id="expenseFormTitle">Add expense</h2>
+                </div>
+
+                <div class="notice" id="expenseNoPeopleNotice" hidden>
+                    <p>Add the people in your group before logging expenses.</p>
+                    <button class="btn btn-sm btn-primary" data-goto="people" type="button">Add people</button>
+                </div>
+
+                <form id="expenseForm" class="card form-card" novalidate>
+                    <div class="amount-field">
+                        <div class="amount-currency">
+                            <label for="expenseCurrencyInput" class="sr-only">Currency</label>
+                            <input id="expenseCurrencyInput" list="currencyList" value="LKR" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="3" required>
+                        </div>
+                        <div class="amount-value">
+                            <label for="amountInput" class="sr-only">Amount</label>
+                            <input type="number" id="amountInput" placeholder="0.00" step="0.01" min="0" inputmode="decimal" enterkeyhint="next" required>
+                        </div>
+                    </div>
+
                     <div class="form-group">
-                        <input type="password" id="authPasswordInput" placeholder="Password" autocomplete="current-password">
+                        <label for="descriptionInput">What was it for?</label>
+                        <input type="text" id="descriptionInput" placeholder="e.g., Dinner, Taxi, Hotel" autocomplete="off" autocapitalize="sentences" enterkeyhint="done" maxlength="120">
                     </div>
-                    <div class="helper-actions">
-                        <button id="loginBtn" type="button" class="btn-helper">Log in</button>
-                        <button id="signupBtn" type="button" class="btn-helper">Sign up</button>
-                        <button id="googleLoginBtn" type="button" class="btn-helper">Google</button>
-                    </div>
-                </div>
-                <div id="authSignedInView" hidden>
-                    <p class="text-small" id="authUserText"></p>
-                    <button id="uploadLocalSessionsBtn" type="button" class="btn-helper">Upload Local Sessions</button>
-                    <button id="logoutBtn" type="button" class="btn-helper">Log out</button>
-                </div>
-            </div>
 
-            <div class="stats-grid" id="homeStats" aria-label="Summary">
-                <div class="stat-card">
-                    <p class="stat-label">People</p>
-                    <p class="stat-value" id="statPeople">0</p>
-                </div>
-                <div class="stat-card">
-                    <p class="stat-label">Expenses</p>
-                    <p class="stat-value" id="statExpenses">0</p>
-                </div>
-                <div class="stat-card">
-                    <p class="stat-label">Total Spent</p>
-                    <p class="stat-value" id="statTotal">LKR0.00</p>
-                </div>
-            </div>
-
-            <div class="home-buttons">
-                <button class="btn-home" data-target="people" type="button">Manage People</button>
-                <button class="btn-home" data-target="add-expense" type="button">Add Expense</button>
-                <button class="btn-home" data-target="expenses" type="button">View Expenses</button>
-                <button class="btn-home" data-target="settlements" type="button">Get Settlements</button>
-            </div>
-
-            <div class="home-footer">
-                <button id="clearAllBtn" class="btn-clear" type="button">Clear Session Data</button>
-            </div>
-        </section>
-
-        <section id="people" class="page">
-            <h2>Manage People</h2>
-            <div class="input-group">
-                <input type="text" id="personInput" placeholder="Enter person name" autocomplete="off" aria-label="Person name">
-                <button id="addPersonBtn" type="button">Add Person</button>
-            </div>
-            <ul id="peopleList" class="list"></ul>
-        </section>
-
-        <section id="sessions" class="page">
-            <h2>Sessions</h2>
-
-            <div class="form-group">
-                <label for="sessionSelect">Current session:</label>
-                <select id="sessionSelect"></select>
-                <p class="text-muted text-small" id="sessionMetaText">Sessions keep people, expenses, and conversions separate.</p>
-            </div>
-            <div class="form-group" id="inviteGroup" hidden>
-                <label for="inviteLinkInput">Invite link:</label>
-                <div class="input-group">
-                    <input type="text" id="inviteLinkInput" readonly>
-                    <button id="copyInviteBtn" class="btn-helper" type="button">Copy</button>
-                </div>
-            </div>
-
-            <div class="form-group">
-                <label>Create new session:</label>
-                <div class="input-group">
-                    <input type="text" id="newSessionNameInput" placeholder="e.g., Malaysia Trip" autocomplete="off" aria-label="New session name">
-                    <button id="createSessionBtn" class="btn-primary" type="button">Create</button>
-                </div>
-            </div>
-
-            <div class="form-group">
-                <label>Rename current session:</label>
-                <div class="input-group">
-                    <input type="text" id="renameSessionNameInput" placeholder="New name" autocomplete="off" aria-label="Rename session">
-                    <button id="renameSessionBtn" class="btn-helper" type="button">Rename</button>
-                </div>
-            </div>
-
-            <div class="form-group">
-                <button id="deleteSessionBtn" class="btn-clear" type="button">Delete current session</button>
-            </div>
-
-            <div id="sessionSummaryContainer">
-                <p class="empty-message">No session selected</p>
-            </div>
-
-            <div class="form-group" id="memberManagementGroup" hidden>
-                <label>Session members:</label>
-                <div id="memberListContainer">
-                    <p class="empty-message">No members found</p>
-                </div>
-            </div>
-        </section>
-
-        <section id="add-expense" class="page">
-            <h2>Add Expense</h2>
-            <form id="expenseForm">
-                <div class="form-group">
-                    <label for="payerSelect">Payer:</label>
-                    <select id="payerSelect" required>
-                        <option value="">Select person</option>
-                    </select>
-                </div>
-
-                <div class="form-row">
                     <div class="form-group">
-                        <label for="expenseCurrencyInput">Currency:</label>
-                        <input id="expenseCurrencyInput" list="currencyList" value="LKR" autocomplete="off" required>
+                        <label for="payerSelect">Paid by</label>
+                        <select id="payerSelect" required>
+                            <option value="">Select person</option>
+                        </select>
                     </div>
+
+                    <div class="fx-box" id="fxGroup" hidden>
+                        <div class="form-group">
+                            <label for="fxMethodSelect">Convert to LKR using</label>
+                            <select id="fxMethodSelect">
+                                <option value="manual">Rate at purchase</option>
+                                <option value="allocations">My conversions</option>
+                            </select>
+                        </div>
+
+                        <div class="form-group" id="fxManualGroup" hidden>
+                            <label for="fxRateInput">Exchange rate (LKR per 1 unit)</label>
+                            <input type="number" id="fxRateInput" placeholder="e.g., 310.25" step="0.0001" min="0" inputmode="decimal">
+                        </div>
+
+                        <div class="form-group" id="fxAllocationsGroup" hidden>
+                            <div class="label-row">
+                                <span class="label">Conversions used</span>
+                                <div class="chip-actions">
+                                    <button type="button" id="fxAutoFillBtn" class="link-btn">Auto-fill</button>
+                                    <button type="button" id="fxClearAllocationsBtn" class="link-btn">Clear</button>
+                                </div>
+                            </div>
+                            <div id="fxAllocationsContainer" class="allocation-list"></div>
+                        </div>
+
+                        <div id="fxPreviewGroup" hidden>
+                            <p class="fx-preview">
+                                Effective cost
+                                <strong id="fxBasePreview">LKR 0.00</strong>
+                                <span class="text-muted" id="fxRatePreview"></span>
+                            </p>
+                        </div>
+                    </div>
+
                     <div class="form-group">
-                        <label for="amountInput">Amount:</label>
-                        <input type="number" id="amountInput" placeholder="0.00" step="0.01" min="0" required>
+                        <div class="label-row">
+                            <span class="label" id="beneficiariesLabel">Split between</span>
+                            <div class="chip-actions">
+                                <button type="button" id="selectAllBtn" class="link-btn">All</button>
+                                <button type="button" id="deselectAllBtn" class="link-btn">None</button>
+                            </div>
+                        </div>
+                        <div id="beneficiariesContainer" class="chip-group" role="group" aria-labelledby="beneficiariesLabel"></div>
+                        <p class="split-preview" id="splitPreview" aria-live="polite"></p>
                     </div>
-                </div>
 
-                <div class="form-group" id="fxGroup" hidden>
-                    <label for="fxMethodSelect">Convert to LKR using:</label>
-                    <select id="fxMethodSelect">
-                        <option value="manual">Rate at purchase</option>
-                        <option value="allocations">My conversions</option>
-                    </select>
-                </div>
-
-                <div class="form-group" id="fxManualGroup" hidden>
-                    <label for="fxRateInput">Exchange rate (LKR per 1 unit):</label>
-                    <input type="number" id="fxRateInput" placeholder="e.g., 310.25" step="0.0001" min="0">
-                </div>
-
-                <div class="form-group" id="fxAllocationsGroup" hidden>
-                    <label>Conversions used (same currency):</label>
-                    <div class="helper-actions">
-                        <button type="button" id="fxAutoFillBtn" class="btn-helper">Auto-fill</button>
-                        <button type="button" id="fxClearAllocationsBtn" class="btn-helper">Clear</button>
+                    <div class="form-actions sticky-actions">
+                        <button type="button" id="cancelEditBtn" class="btn btn-ghost" hidden>Cancel</button>
+                        <button type="submit" class="btn btn-primary btn-block btn-lg" id="submitExpenseBtn">Add Expense</button>
                     </div>
-                    <div id="fxAllocationsContainer" class="allocation-list"></div>
-                </div>
+                </form>
+            </section>
 
-                <div class="form-group" id="fxPreviewGroup" hidden>
-                    <p class="fx-preview">
-                        Effective cost:
-                        <strong id="fxBasePreview">LKR0.00</strong>
-                        <span class="text-muted" id="fxRatePreview"></span>
-                    </p>
+            <!-- CONVERSIONS -->
+            <section id="conversions" class="page" aria-labelledby="conversionsTitle">
+                <div class="page-head">
+                    <h2 id="conversionsTitle">Conversions</h2>
                 </div>
+                <p class="hint page-hint">Record currency you exchanged so foreign expenses use your real rate.</p>
 
-                <div class="form-group">
-                    <label for="descriptionInput">Description:</label>
-                    <input type="text" id="descriptionInput" placeholder="e.g., Dinner, Movie tickets..." autocomplete="off">
-                </div>
-
-                <div class="form-group">
-                    <label>Beneficiaries:</label>
-                    <div class="helper-actions">
-                        <button type="button" id="selectAllBtn" class="btn-helper">Select All</button>
-                        <button type="button" id="deselectAllBtn" class="btn-helper">Deselect All</button>
-                    </div>
-                    <div id="beneficiariesContainer" class="checkbox-group"></div>
-                </div>
-
-                <div class="form-actions">
-                    <button type="submit" class="btn-primary" id="submitExpenseBtn">Add Expense</button>
-                    <button type="button" id="cancelEditBtn" class="btn-cancel" hidden>Cancel</button>
-                </div>
-            </form>
-        </section>
-
-        <section id="conversions" class="page">
-            <h2>Conversions</h2>
-            <form id="conversionForm">
-                <div class="form-group">
-                    <label for="conversionPersonSelect">Person:</label>
-                    <select id="conversionPersonSelect" required>
-                        <option value="">Select person</option>
-                    </select>
-                </div>
-
-                <div class="form-row">
+                <form id="conversionForm" class="card form-card" novalidate>
                     <div class="form-group">
-                        <label for="conversionFromAmount">From amount:</label>
-                        <input type="number" id="conversionFromAmount" placeholder="0.00" step="0.01" min="0" required>
+                        <label for="conversionPersonSelect">Person</label>
+                        <select id="conversionPersonSelect" required>
+                            <option value="">Select person</option>
+                        </select>
                     </div>
+
+                    <div class="convert-grid">
+                        <div class="form-group">
+                            <label for="conversionFromAmount">You gave</label>
+                            <div class="money-input">
+                                <input type="number" id="conversionFromAmount" placeholder="0.00" step="0.01" min="0" inputmode="decimal" required>
+                                <input id="conversionFromCurrency" list="currencyList" value="LKR" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="3" aria-label="From currency" required>
+                            </div>
+                        </div>
+                        <div class="convert-arrow" aria-hidden="true"><svg class="icon"><use href="#i-arrow"/></svg></div>
+                        <div class="form-group">
+                            <label for="conversionToAmount">You got</label>
+                            <div class="money-input">
+                                <input type="number" id="conversionToAmount" placeholder="0.00" step="0.01" min="0" inputmode="decimal" required>
+                                <input id="conversionToCurrency" list="currencyList" value="USD" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="3" aria-label="To currency" required>
+                            </div>
+                        </div>
+                    </div>
+
                     <div class="form-group">
-                        <label for="conversionFromCurrency">From currency:</label>
-                        <input id="conversionFromCurrency" list="currencyList" value="LKR" autocomplete="off" required>
+                        <label for="conversionNoteInput">Note <span class="optional">(optional)</span></label>
+                        <input type="text" id="conversionNoteInput" placeholder="e.g., Airport exchange" autocomplete="off" maxlength="120">
+                    </div>
+
+                    <div class="form-group" id="conversionFundingGroup" hidden>
+                        <label for="conversionFundingMethodSelect">Cost basis (LKR)</label>
+                        <select id="conversionFundingMethodSelect">
+                            <option value="allocations">Use my holdings</option>
+                            <option value="manual">Enter rate to LKR</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group" id="conversionManualGroup" hidden>
+                        <label for="conversionFromRateToLkrInput">Rate (LKR per 1 from-currency)</label>
+                        <input type="number" id="conversionFromRateToLkrInput" placeholder="e.g., 320.50" step="0.0001" min="0" inputmode="decimal">
+                    </div>
+
+                    <div class="form-group" id="conversionAllocationsGroup" hidden>
+                        <div class="label-row">
+                            <span class="label">Holdings used</span>
+                            <div class="chip-actions">
+                                <button type="button" id="conversionAutoFillBtn" class="link-btn">Auto-fill</button>
+                                <button type="button" id="conversionClearAllocationsBtn" class="link-btn">Clear</button>
+                            </div>
+                        </div>
+                        <div id="conversionAllocationsContainer" class="allocation-list"></div>
+                    </div>
+
+                    <div class="form-group" id="conversionPreviewGroup" hidden>
+                        <p class="fx-preview">
+                            Cost in LKR
+                            <strong id="conversionCostPreview">LKR 0.00</strong>
+                            <span class="text-muted" id="conversionRatePreview"></span>
+                        </p>
+                    </div>
+
+                    <button type="submit" class="btn btn-primary btn-block" id="submitConversionBtn">Add Conversion</button>
+                </form>
+
+                <h3 class="section-title">Holdings</h3>
+                <div id="holdingsContainer">
+                    <p class="empty-message">No holdings yet</p>
+                </div>
+
+                <h3 class="section-title">All conversions</h3>
+                <div id="conversionListContainer">
+                    <p class="empty-message">No conversions yet</p>
+                </div>
+            </section>
+
+            <!-- EXPENSES -->
+            <section id="expenses" class="page" aria-labelledby="expensesTitle">
+                <div class="page-head">
+                    <h2 id="expensesTitle">Expenses</h2>
+                    <button class="btn btn-sm btn-primary" data-goto="add-expense" type="button">
+                        <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span>Add</span>
+                    </button>
+                </div>
+                <div class="search-field" id="expenseSearchWrap" hidden>
+                    <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+                    <input type="search" id="expenseSearchInput" placeholder="Search expenses" aria-label="Search expenses" autocomplete="off" enterkeyhint="search">
+                </div>
+                <div id="expenseListContainer">
+                    <p class="empty-message">No expenses yet</p>
+                </div>
+            </section>
+
+            <!-- BALANCES -->
+            <section id="balances" class="page" aria-labelledby="balancesTitle">
+                <div class="page-head">
+                    <h2 id="balancesTitle">Balances</h2>
+                </div>
+                <p class="hint page-hint">Tap a person to see how their balance adds up.</p>
+                <div id="balancesContainer">
+                    <p class="empty-message">No balances yet</p>
+                </div>
+                <button class="btn btn-primary btn-block" id="balancesSettleBtn" data-goto="settlements" type="button" hidden>
+                    <svg class="icon" aria-hidden="true"><use href="#i-swap"/></svg> See who pays whom
+                </button>
+            </section>
+
+            <!-- SETTLEMENTS -->
+            <section id="settlements" class="page" aria-labelledby="settlementsTitle">
+                <div class="page-head">
+                    <h2 id="settlementsTitle">Settle up</h2>
+                    <button class="btn btn-sm btn-secondary" id="shareSettlementsBtn" type="button" hidden>
+                        <svg class="icon" aria-hidden="true"><use href="#i-share"/></svg><span>Share</span>
+                    </button>
+                </div>
+
+                <div class="card settlement-controls">
+                    <label class="switch-row" for="smartSettlementToggle">
+                        <span class="switch-text">
+                            <strong>Smart settlement</strong>
+                            <span class="text-muted text-small" id="modeIndicator">(Optimized)</span>
+                        </span>
+                        <input type="checkbox" id="smartSettlementToggle" class="switch" role="switch" checked>
+                    </label>
+
+                    <div class="form-group" id="collectorGroup" hidden>
+                        <label for="collectorSelect">Who collects and pays out?</label>
+                        <select id="collectorSelect">
+                            <option value="">Select person to collect</option>
+                        </select>
                     </div>
                 </div>
 
-                <div class="form-row">
-                    <div class="form-group">
-                        <label for="conversionToAmount">To amount:</label>
-                        <input type="number" id="conversionToAmount" placeholder="0.00" step="0.01" min="0" required>
-                    </div>
-                    <div class="form-group">
-                        <label for="conversionToCurrency">To currency:</label>
-                        <input id="conversionToCurrency" list="currencyList" value="USD" autocomplete="off" required>
-                    </div>
+                <div id="settlementsContainer">
+                    <p class="empty-message">No settlements needed</p>
                 </div>
-
-                <div class="form-group">
-                    <label for="conversionNoteInput">Note (optional):</label>
-                    <input type="text" id="conversionNoteInput" placeholder="e.g., Airport exchange" autocomplete="off">
-                </div>
-
-                <div class="form-group" id="conversionFundingGroup" hidden>
-                    <label for="conversionFundingMethodSelect">Cost basis (LKR):</label>
-                    <select id="conversionFundingMethodSelect">
-                        <option value="allocations">Use my holdings</option>
-                        <option value="manual">Enter rate to LKR</option>
-                    </select>
-                </div>
-
-                <div class="form-group" id="conversionManualGroup" hidden>
-                    <label for="conversionFromRateToLkrInput">Rate (LKR per 1 from-currency):</label>
-                    <input type="number" id="conversionFromRateToLkrInput" placeholder="e.g., 320.50" step="0.0001" min="0">
-                </div>
-
-                <div class="form-group" id="conversionAllocationsGroup" hidden>
-                    <label>Holdings used (from currency):</label>
-                    <div class="helper-actions">
-                        <button type="button" id="conversionAutoFillBtn" class="btn-helper">Auto-fill</button>
-                        <button type="button" id="conversionClearAllocationsBtn" class="btn-helper">Clear</button>
-                    </div>
-                    <div id="conversionAllocationsContainer" class="allocation-list"></div>
-                </div>
-
-                <div class="form-group" id="conversionPreviewGroup" hidden>
-                    <p class="fx-preview">
-                        Cost in LKR:
-                        <strong id="conversionCostPreview">LKR0.00</strong>
-                        <span class="text-muted" id="conversionRatePreview"></span>
-                    </p>
-                </div>
-
-                <div class="form-actions">
-                    <button type="submit" class="btn-primary" id="submitConversionBtn">Add Conversion</button>
-                </div>
-            </form>
-
-            <div class="divider"></div>
-
-            <h3 class="subheading">Holdings</h3>
-            <div id="holdingsContainer">
-                <p class="empty-message">No holdings yet</p>
-            </div>
-
-            <h3 class="subheading">All Conversions</h3>
-            <div id="conversionListContainer">
-                <p class="empty-message">No conversions yet</p>
-            </div>
-        </section>
-
-        <section id="expenses" class="page">
-            <h2>All Expenses</h2>
-            <div id="expenseListContainer">
-                <p class="empty-message">No expenses yet</p>
-            </div>
-        </section>
-
-        <section id="balances" class="page">
-            <h2>Balances</h2>
-            <div id="balancesContainer">
-                <p class="empty-message">No balances yet</p>
-            </div>
-        </section>
-
-        <section id="settlements" class="page">
-            <h2>Settlements</h2>
-
-            <div class="settlement-controls">
-                <div class="form-group">
-                    <label for="smartSettlementToggle">Settlement Mode:</label>
-                    <div class="toggle-group">
-                        <label class="toggle-label">
-                            <input type="checkbox" id="smartSettlementToggle" class="toggle-checkbox" checked>
-                            <span>Smart Settlement</span>
-                        </label>
-                        <span class="mode-indicator" id="modeIndicator">(Optimized)</span>
-                    </div>
-                </div>
-
-                <div class="form-group" id="collectorGroup" hidden>
-                    <label for="collectorSelect">Collector Person:</label>
-                    <select id="collectorSelect">
-                        <option value="">Select person to collect</option>
-                    </select>
-                </div>
-            </div>
-
-            <div id="settlementsContainer">
-                <p class="empty-message">No settlements needed</p>
-            </div>
-        </section>
-    </main>
+            </section>
+        </main>
+    </div>
 
     <datalist id="currencyList">
         <option value="LKR"></option>
@@ -356,25 +559,35 @@
         <option value="AED"></option>
         <option value="JPY"></option>
         <option value="INR"></option>
+        <option value="AUD"></option>
+        <option value="CAD"></option>
+        <option value="CNY"></option>
+        <option value="IDR"></option>
+        <option value="MVR"></option>
+        <option value="QAR"></option>
+        <option value="SAR"></option>
     </datalist>
 
     <div id="invitePersonModal" class="modal-backdrop" hidden aria-hidden="true">
         <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="invitePersonModalTitle">
-            <h3 id="invitePersonModalTitle">Join Session As</h3>
-            <p class="text-muted text-small">Select an existing person or enter a new name.</p>
+            <div class="sheet-handle" aria-hidden="true"></div>
+            <h3 id="invitePersonModalTitle">Join session as</h3>
+            <p class="text-muted text-small">Pick yourself from the list, or enter a new name.</p>
             <form id="invitePersonForm">
                 <div class="modal-list" id="invitePersonExistingList"></div>
                 <div class="form-group">
-                    <label for="invitePersonNewNameInput">Or create new person:</label>
-                    <input type="text" id="invitePersonNewNameInput" autocomplete="off" placeholder="Enter name">
+                    <label for="invitePersonNewNameInput">Or create new person</label>
+                    <input type="text" id="invitePersonNewNameInput" autocomplete="off" autocapitalize="words" placeholder="Enter name">
                 </div>
-                <div class="form-actions modal-actions">
-                    <button type="button" id="invitePersonCancelBtn" class="btn-cancel">Cancel</button>
-                    <button type="submit" id="invitePersonConfirmBtn" class="btn-primary">Join Session</button>
+                <div class="modal-actions">
+                    <button type="button" id="invitePersonCancelBtn" class="btn btn-ghost">Cancel</button>
+                    <button type="submit" id="invitePersonConfirmBtn" class="btn btn-primary">Join Session</button>
                 </div>
             </form>
         </div>
     </div>
+
+    <div class="toast-region" id="toastRegion" role="status" aria-live="polite"></div>
 
     <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>

@@ -1,8 +1,12 @@
 if ('serviceWorker' in navigator) {
     window.addEventListener('load', async () => {
         try {
+            // Only reload on controller change when an older worker was already in control.
+            // On first install, clients.claim() also fires controllerchange; reloading then
+            // would throw away whatever the user just started typing.
+            const hadController = !!navigator.serviceWorker.controller;
             navigator.serviceWorker.addEventListener('controllerchange', () => {
-                if (window.__gananSwReloading) return;
+                if (!hadController || window.__gananSwReloading) return;
                 window.__gananSwReloading = true;
                 window.location.reload();
             });
@@ -92,6 +96,22 @@ function normalizeCurrency(code) {
     return normalized;
 }
 
+/** JSON.stringify with object keys sorted, so data read back from Firestore (which
+ * returns map keys in sorted order) compares equal to the same data held locally. */
+function stableStringify(value) {
+    return JSON.stringify(value, (key, val) => {
+        if (val && typeof val === 'object' && !Array.isArray(val)) {
+            return Object.keys(val)
+                .sort()
+                .reduce((sorted, name) => {
+                    sorted[name] = val[name];
+                    return sorted;
+                }, {});
+        }
+        return val;
+    });
+}
+
 function roundMoney(value) {
     return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
 }
@@ -104,35 +124,193 @@ function generateId(prefix) {
     return `${safePrefix}${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function showPage(pageId) {
-    const pages = document.querySelectorAll('.page');
-    pages.forEach((page) => {
-        page.classList.toggle('active', page.id === pageId);
+const PAGE_IDS = ['home', 'account', 'people', 'sessions', 'add-expense', 'conversions', 'expenses', 'balances', 'settlements'];
+const MORE_PAGES = new Set(['settlements', 'people', 'conversions', 'sessions', 'account']);
+let currentPageId = 'home';
+
+function showPage(pageId, { push = true } = {}) {
+    const target = PAGE_IDS.includes(pageId) ? pageId : 'home';
+    const changed = target !== currentPageId;
+    currentPageId = target;
+
+    document.querySelectorAll('.page').forEach((page) => {
+        page.classList.toggle('active', page.id === target);
     });
 
     document.querySelectorAll('.nav-btn[data-page]').forEach((button) => {
-        const isActive = button.getAttribute('data-page') === pageId;
+        const isActive = button.getAttribute('data-page') === target;
         button.classList.toggle('active', isActive);
-        button.setAttribute('aria-current', isActive ? 'page' : 'false');
+        if (isActive) {
+            button.setAttribute('aria-current', 'page');
+        } else {
+            button.removeAttribute('aria-current');
+        }
     });
 
+    const moreBtn = document.getElementById('moreBtn');
+    if (moreBtn) moreBtn.classList.toggle('active', MORE_PAGES.has(target));
+
     closeMenu();
+
+    if (push && changed) {
+        try {
+            const url = new URL(window.location.href);
+            url.hash = target === 'home' ? '' : target;
+            window.history.pushState({ page: target }, '', `${url.pathname}${url.search}${url.hash}`);
+        } catch {}
+    }
+
+    if (changed) {
+        window.scrollTo({ top: 0, behavior: 'instant' in window ? 'instant' : 'auto' });
+        if (typeof app !== 'undefined' && typeof app.onPageShown === 'function') {
+            app.onPageShown(target);
+        }
+    }
+}
+
+function getPageFromHash() {
+    const hash = String(window.location.hash || '').replace(/^#\/?/, '');
+    return PAGE_IDS.includes(hash) ? hash : null;
 }
 
 function toggleMenu() {
-    const hamburger = document.getElementById('hamburger');
-    const navMenu = document.getElementById('navMenu');
-    const isOpen = navMenu.classList.toggle('active');
-    hamburger.classList.toggle('active', isOpen);
-    hamburger.setAttribute('aria-expanded', String(isOpen));
+    const sheet = document.getElementById('moreSheet');
+    if (!sheet) return;
+    if (sheet.classList.contains('open')) {
+        closeMenu();
+    } else {
+        openMenu();
+    }
+}
+
+function openMenu() {
+    const sheet = document.getElementById('moreSheet');
+    const backdrop = document.getElementById('moreBackdrop');
+    const moreBtn = document.getElementById('moreBtn');
+    if (!sheet) return;
+    sheet.classList.add('open');
+    if (backdrop) backdrop.hidden = false;
+    if (moreBtn) moreBtn.setAttribute('aria-expanded', 'true');
+    const firstItem = sheet.querySelector('.nav-btn');
+    if (firstItem) firstItem.focus({ preventScroll: true });
 }
 
 function closeMenu() {
-    const hamburger = document.getElementById('hamburger');
-    const navMenu = document.getElementById('navMenu');
-    navMenu.classList.remove('active');
-    hamburger.classList.remove('active');
-    hamburger.setAttribute('aria-expanded', 'false');
+    const sheet = document.getElementById('moreSheet');
+    const backdrop = document.getElementById('moreBackdrop');
+    const moreBtn = document.getElementById('moreBtn');
+    if (!sheet) return;
+    const wasOpen = sheet.classList.contains('open');
+    sheet.classList.remove('open');
+    if (backdrop) backdrop.hidden = true;
+    if (moreBtn) moreBtn.setAttribute('aria-expanded', 'false');
+    if (wasOpen && moreBtn && document.activeElement && sheet.contains(document.activeElement)) {
+        moreBtn.focus({ preventScroll: true });
+    }
+}
+
+function isMenuOpen() {
+    return !!document.getElementById('moreSheet')?.classList.contains('open');
+}
+
+/**
+ * Lightweight, non-blocking notification. Replaces alert() for feedback so the
+ * flow is not interrupted on mobile.
+ */
+function toast(message, { type = 'info', duration, action } = {}) {
+    const region = document.getElementById('toastRegion');
+    if (!region) {
+        console.log(`[${type}] ${message}`);
+        return;
+    }
+
+    const element = document.createElement('div');
+    element.className = `toast toast-${type}`;
+    element.setAttribute('role', type === 'error' ? 'alert' : 'status');
+
+    const text = document.createElement('span');
+    text.textContent = String(message || '');
+    element.appendChild(text);
+
+    let timer = null;
+    const dismiss = () => {
+        if (timer) clearTimeout(timer);
+        element.classList.add('leaving');
+        setTimeout(() => element.remove(), 220);
+    };
+
+    if (action?.label && typeof action.onClick === 'function') {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'toast-action';
+        button.textContent = action.label;
+        button.addEventListener('click', () => {
+            dismiss();
+            action.onClick();
+        });
+        element.appendChild(button);
+    }
+
+    while (region.children.length >= 3) {
+        region.firstElementChild.remove();
+    }
+    region.appendChild(element);
+
+    const ms = duration ?? (type === 'error' ? 5500 : action ? 4500 : 2800);
+    timer = setTimeout(dismiss, ms);
+}
+
+function avatarHue(name) {
+    const text = String(name || '');
+    let hash = 0;
+    for (let i = 0; i < text.length; i += 1) {
+        hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
+    }
+    return hash % 360;
+}
+
+function initials(name) {
+    const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+    if (parts.length === 0) return '?';
+    if (parts.length === 1) return Array.from(parts[0]).slice(0, 2).join('');
+    return `${Array.from(parts[0])[0]}${Array.from(parts[parts.length - 1])[0]}`;
+}
+
+function formatRelativeDate(timestamp) {
+    const value = Number(timestamp);
+    if (!Number.isFinite(value) || value <= 0) return '';
+    const date = new Date(value);
+    const now = new Date();
+    const startOfDay = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const diffDays = Math.round((startOfDay(now) - startOfDay(date)) / 86400000);
+    if (diffDays === 0) return 'Today';
+    if (diffDays === 1) return 'Yesterday';
+    const sameYear = date.getFullYear() === now.getFullYear();
+    return date.toLocaleDateString(undefined, sameYear ? { month: 'short', day: 'numeric' } : { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+const FRIENDLY_AUTH_ERRORS = {
+    'auth/invalid-email': 'That email address looks invalid.',
+    'auth/missing-email': 'Enter your email address.',
+    'auth/user-not-found': 'No account found with that email. Try "Create account".',
+    'auth/wrong-password': 'Incorrect email or password.',
+    'auth/invalid-credential': 'Incorrect email or password.',
+    'auth/invalid-login-credentials': 'Incorrect email or password.',
+    'auth/email-already-in-use': 'An account with this email already exists. Try logging in.',
+    'auth/weak-password': 'Password must be at least 6 characters.',
+    'auth/missing-password': 'Enter your password.',
+    'auth/too-many-requests': 'Too many attempts. Please wait a moment and try again.',
+    'auth/network-request-failed': 'Network error. Check your connection and try again.',
+    'auth/user-disabled': 'This account has been disabled.',
+    'auth/unauthorized-domain':
+        'This domain is not authorized for sign-in. In Firebase Console > Authentication > Settings > Authorized domains, add this host.',
+    'auth/api-key-not-valid': 'Firebase API key is blocked for this domain. Update the API key restrictions in Google Cloud Console.'
+};
+
+function friendlyAuthError(error, fallback = 'Something went wrong. Please try again.') {
+    const code = error?.code;
+    if (code && FRIENDLY_AUTH_ERRORS[code]) return FRIENDLY_AUTH_ERRORS[code];
+    return error?.message || fallback;
 }
 
 const app = {
@@ -149,6 +327,10 @@ const app = {
     uploadingLocalSessions: false,
     loadingFromRemote: false,
     latestSessionPayloadSignature: '',
+    remoteReady: false,
+    pendingActiveSessionId: null,
+    loadedSessionId: null,
+    expenseSearch: '',
     sessions: [],
     activeSessionId: null,
     people: [],
@@ -156,7 +338,7 @@ const app = {
     conversions: [],
     balances: {},
     expandedBalances: {},
-    editingIndex: null,
+    editingExpenseId: null,
     smartSettlement: true,
     collectorPerson: null,
     fxAllocationsContextKey: null,
@@ -248,13 +430,43 @@ const app = {
             invitePersonForm: document.getElementById('invitePersonForm'),
             invitePersonExistingList: document.getElementById('invitePersonExistingList'),
             invitePersonNewNameInput: document.getElementById('invitePersonNewNameInput'),
-            invitePersonCancelBtn: document.getElementById('invitePersonCancelBtn')
+            invitePersonCancelBtn: document.getElementById('invitePersonCancelBtn'),
+            forgotPasswordBtn: document.getElementById('forgotPasswordBtn'),
+            accountAvatar: document.getElementById('accountAvatar'),
+            authAvatar: document.getElementById('authAvatar'),
+            sessionChipName: document.getElementById('sessionChipName'),
+            homeTitle: document.getElementById('homeTitle'),
+            statSettlements: document.getElementById('statSettlements'),
+            syncBanner: document.getElementById('syncBanner'),
+            onboardingCard: document.getElementById('onboardingCard'),
+            stepPeople: document.getElementById('stepPeople'),
+            stepExpense: document.getElementById('stepExpense'),
+            stepSettle: document.getElementById('stepSettle'),
+            homeSettleCard: document.getElementById('homeSettleCard'),
+            homeSettlePreview: document.getElementById('homeSettlePreview'),
+            homeRecentCard: document.getElementById('homeRecentCard'),
+            homeRecentList: document.getElementById('homeRecentList'),
+            peopleCount: document.getElementById('peopleCount'),
+            expenseNoPeopleNotice: document.getElementById('expenseNoPeopleNotice'),
+            expenseFormTitle: document.getElementById('expenseFormTitle'),
+            splitPreview: document.getElementById('splitPreview'),
+            expenseSearchWrap: document.getElementById('expenseSearchWrap'),
+            expenseSearchInput: document.getElementById('expenseSearchInput'),
+            balancesSettleBtn: document.getElementById('balancesSettleBtn'),
+            shareSettlementsBtn: document.getElementById('shareSettlementsBtn'),
+            shareInviteBtn: document.getElementById('shareInviteBtn'),
+            leaveSessionBtn: document.getElementById('leaveSessionBtn')
         };
     },
 
     addPerson(name) {
-        const normalized = name.trim();
-        if (!normalized || this.people.includes(normalized)) return;
+        const normalized = String(name || '').trim();
+        if (!normalized) return false;
+        const duplicate = this.people.find((person) => person.localeCompare(normalized, undefined, { sensitivity: 'accent' }) === 0);
+        if (duplicate) {
+            toast(`"${duplicate}" is already in this session.`, { type: 'error' });
+            return false;
+        }
 
         this.people.push(normalized);
 
@@ -263,10 +475,19 @@ const app = {
         }
 
         this.render();
+        return true;
     },
 
     removePerson(name) {
-        if (!confirm(`Are you sure you want to remove "${name}"?`)) return;
+        const paidCount = this.expenses.filter((expense) => expense.payer === name).length;
+        const sharedCount = this.expenses.filter((expense) => expense.payer !== name && expense.for.includes(name)).length;
+        const conversionCount = this.conversions.filter((conversion) => conversion.person === name).length;
+        const impacts = [];
+        if (paidCount > 0) impacts.push(`${paidCount} expense${paidCount === 1 ? '' : 's'} they paid will be deleted`);
+        if (sharedCount > 0) impacts.push(`they will be removed from ${sharedCount} other expense split${sharedCount === 1 ? '' : 's'}`);
+        if (conversionCount > 0) impacts.push(`${conversionCount} conversion${conversionCount === 1 ? '' : 's'} will be deleted`);
+        const impactText = impacts.length > 0 ? `\n\n- ${impacts.join('\n- ')}` : '';
+        if (!confirm(`Remove "${name}"?${impactText}`)) return;
 
         this.people = this.people.filter((person) => person !== name);
 
@@ -352,16 +573,35 @@ const app = {
     },
 
     upsertExpense(payload) {
-        if (!payload?.payer || payload.amount <= 0 || payload.for.length === 0) return;
+        if (!payload?.payer || payload.amount <= 0 || payload.for.length === 0) return false;
 
-        if (this.editingIndex !== null) {
-            this.expenses[this.editingIndex] = payload;
-            this.editingIndex = null;
+        const existingIndex = this.editingExpenseId ? this.expenses.findIndex((expense) => expense.id === this.editingExpenseId) : -1;
+        if (existingIndex !== -1) {
+            this.expenses[existingIndex] = payload;
         } else {
             this.expenses.push(payload);
         }
+        this.editingExpenseId = null;
 
         this.render();
+        return existingIndex !== -1 ? 'updated' : 'added';
+    },
+
+    deleteExpense(expenseId) {
+        const index = this.expenses.findIndex((expense) => expense.id === expenseId);
+        if (index === -1) return;
+        const expense = this.expenses[index];
+
+        const original = this.getExpenseOriginal(expense);
+        const originalLabel = normalizeCurrency(original.currency) === BASE_CURRENCY ? '' : ` (${formatMoney(original.amount, original.currency)})`;
+        if (!confirm(`Delete "${expense.description}" paid by ${expense.payer} - ${formatMoney(expense.amount, BASE_CURRENCY)}${originalLabel}?`)) return;
+
+        this.expenses.splice(index, 1);
+        if (this.editingExpenseId === expenseId) {
+            this.resetExpenseForm();
+        }
+        this.render();
+        toast('Expense deleted');
     },
 
     getExpenseOriginal(expense) {
@@ -507,8 +747,10 @@ const app = {
             }
         });
 
-        debtors.sort((a, b) => a.amount - b.amount);
-        creditors.sort((a, b) => a.amount - b.amount);
+        // Match the largest debts with the largest credits first; this tends to
+        // produce the fewest transfers.
+        debtors.sort((a, b) => b.amount - a.amount || a.person.localeCompare(b.person));
+        creditors.sort((a, b) => b.amount - a.amount || a.person.localeCompare(b.person));
 
         const settlements = [];
         let debtorIndex = 0;
@@ -553,6 +795,7 @@ const app = {
 
     save() {
         if (this.loadingFromRemote) return;
+        if (this.currentUser && !this.remoteReady) return;
         this.persistActiveSessionToMemory();
         if (this.currentUser) {
             this.writeActiveSessionId(this.activeSessionId, 'remote');
@@ -673,16 +916,37 @@ const app = {
             return;
         }
 
+        // Complete a Google sign-in that fell back to a full-page redirect.
+        this.auth.getRedirectResult().catch((error) => {
+            if (!error || error.code === 'auth/no-auth-event') return;
+            console.error('Redirect sign-in failed:', error);
+            toast(friendlyAuthError(error, 'Google sign-in failed'), { type: 'error' });
+        });
+
         this.auth.onAuthStateChanged(async (user) => {
+            const wasSignedIn = !!this.currentUser;
             this.currentUser = user || null;
             this.authReady = true;
+            this.remoteReady = false;
+            this.pendingActiveSessionId = null;
             this.updateAuthUI();
 
             if (!user) {
                 this.stopSessionSync();
                 this.loadLocalState();
                 this.render();
+                if (wasSignedIn) toast('Logged out. Showing sessions saved on this device.');
+                if (this.getInviteSessionId()) {
+                    showPage('account', { push: false });
+                    if (this.elements.authStatusText) {
+                        this.elements.authStatusText.textContent = "You've been invited to a shared session. Log in or create an account to join it.";
+                    }
+                }
                 return;
+            }
+
+            if (!wasSignedIn && currentPageId === 'account') {
+                showPage('home');
             }
 
             await this.ensureUserProfile(user);
@@ -707,10 +971,12 @@ const app = {
         } = this.elements;
 
         const isSignedIn = !!this.currentUser;
-        if (authSignedOutView) authSignedOutView.hidden = isSignedIn;
+        if (authSignedOutView) authSignedOutView.hidden = !this.authReady || isSignedIn;
         if (authSignedInView) authSignedInView.hidden = !isSignedIn;
         if (inviteGroup) inviteGroup.hidden = !isSignedIn || !this.activeSessionId;
+        if (this.elements.syncBanner) this.elements.syncBanner.hidden = !this.authReady || isSignedIn || !this.auth;
         this.updateStorageModeUI();
+        this.updateAvatars();
 
         if (uploadLocalSessionsBtn) {
             uploadLocalSessionsBtn.hidden = !isSignedIn;
@@ -724,12 +990,44 @@ const app = {
         }
 
         if (!isSignedIn) {
-            if (authStatusText) authStatusText.textContent = 'Sign in to sync sessions across devices and collaborators.';
+            if (authStatusText) {
+                authStatusText.textContent = this.auth
+                    ? 'Sign in to sync sessions across devices and share them with your group.'
+                    : 'Cloud sync is unavailable right now (could not reach Firebase). Your data is still saved on this device.';
+            }
             return;
         }
 
-        if (authStatusText) authStatusText.textContent = 'Signed in. Session data is synced with Firestore.';
-        if (authUserText) authUserText.textContent = this.currentUser.email || 'Signed in user';
+        if (authStatusText) authStatusText.textContent = 'You are signed in. Your sessions are synced to the cloud.';
+        if (authUserText) authUserText.textContent = this.currentUser.email || this.currentUser.displayName || 'Signed in user';
+    },
+
+    getCurrentUserLabel() {
+        const user = this.currentUser;
+        if (!user) return '';
+        return String(user.displayName || '').trim() || String(user.email || '').split('@')[0] || 'You';
+    },
+
+    updateAvatars() {
+        const { accountAvatar, authAvatar } = this.elements;
+        const label = this.getCurrentUserLabel();
+        const hue = String(avatarHue(this.currentUser?.email || label));
+
+        if (accountAvatar) {
+            if (this.currentUser) {
+                accountAvatar.className = 'avatar avatar-sm';
+                accountAvatar.style.setProperty('--avatar-hue', hue);
+                accountAvatar.textContent = initials(label);
+            } else {
+                accountAvatar.className = 'avatar avatar-sm avatar-ghost';
+                accountAvatar.style.removeProperty('--avatar-hue');
+                accountAvatar.innerHTML = '<svg class="icon icon-sm"><use href="#i-user"/></svg>';
+            }
+        }
+        if (authAvatar && this.currentUser) {
+            authAvatar.style.setProperty('--avatar-hue', hue);
+            authAvatar.textContent = initials(label);
+        }
     },
 
     updateStorageModeUI() {
@@ -737,9 +1035,10 @@ const app = {
         if (!badge) return;
 
         const isRemote = !!this.currentUser;
-        badge.textContent = isRemote ? 'Synced' : 'Local';
+        badge.textContent = isRemote ? (this.remoteReady ? 'Synced' : 'Syncing') : 'Local';
         badge.classList.toggle('mode-badge-remote', isRemote);
         badge.classList.toggle('mode-badge-local', !isRemote);
+        badge.title = isRemote ? 'Data is synced to your account' : 'Data is saved on this device only';
     },
 
     getStoredLocalSessions() {
@@ -754,13 +1053,13 @@ const app = {
 
     async uploadLocalSessionsToFirestore() {
         if (!this.db || !this.currentUser?.uid) {
-            alert('Sign in first to upload local sessions.');
+            toast('Sign in first to upload local sessions.', { type: 'error' });
             return;
         }
 
         const localSessions = this.getStoredLocalSessions();
         if (localSessions.length === 0) {
-            alert('No local sessions found to upload.');
+            toast('No local sessions found on this device.');
             return;
         }
 
@@ -824,14 +1123,18 @@ const app = {
             }
 
             if (firstUploadedRemoteId) {
-                this.activeSessionId = firstUploadedRemoteId;
-                this.writeActiveSessionId(firstUploadedRemoteId, 'remote');
+                this.switchToSessionWhenAvailable(firstUploadedRemoteId);
             }
 
-            alert(`Upload complete. Uploaded: ${uploaded}, skipped: ${skipped}.`);
+            toast(
+                uploaded > 0
+                    ? `Uploaded ${uploaded} session${uploaded === 1 ? '' : 's'}${skipped ? ` (${skipped} already uploaded)` : ''}.`
+                    : 'All local sessions were already uploaded.',
+                { type: 'success' }
+            );
         } catch (error) {
             console.error('Failed to upload local sessions:', error);
-            alert('Failed to upload local sessions.');
+            toast('Failed to upload local sessions.', { type: 'error' });
         } finally {
             this.uploadingLocalSessions = false;
             this.updateAuthUI();
@@ -880,36 +1183,90 @@ const app = {
                         .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
 
                     if (nextSessions.length === 0) {
-                        await this.createDefaultRemoteSession();
+                        try {
+                            await this.createDefaultRemoteSession();
+                        } catch (error) {
+                            console.error('Failed to create default session:', error);
+                            toast('Could not create your first synced session.', { type: 'error' });
+                        }
                         return;
                     }
 
-                    this.sessions = nextSessions;
-
-                    const inviteSessionId = this.getInviteSessionId();
-                    const savedActiveId = this.readActiveSessionId('remote');
-                    const activeExists = (candidate) => candidate && this.sessions.some((session) => session.id === candidate);
-                    const nextActiveId = activeExists(this.activeSessionId)
-                        ? this.activeSessionId
-                        : activeExists(inviteSessionId)
-                        ? inviteSessionId
-                        : activeExists(savedActiveId)
-                        ? savedActiveId
-                        : this.sessions[0].id;
-
-                    if (nextActiveId !== this.activeSessionId) {
-                        this.activeSessionId = nextActiveId;
-                    }
-
-                    this.writeActiveSessionId(this.activeSessionId, 'remote');
-                    this.loadActiveSessionData();
-                    this.render();
+                    this.applyRemoteSessions(nextSessions);
                 },
                 (error) => {
                     console.error('Failed to sync sessions:', error);
-                    alert('Failed to sync sessions from Firestore.');
+                    toast('Failed to sync sessions. Check your connection.', { type: 'error' });
                 }
             );
+    },
+
+    applyRemoteSessions(nextSessions) {
+        const hasLocalUnsavedChanges = !!this.pendingSaveTimer;
+        this.sessions = nextSessions;
+
+        const exists = (candidate) => !!candidate && this.sessions.some((session) => session.id === candidate);
+        const inviteSessionId = this.getInviteSessionId();
+        const savedActiveId = this.readActiveSessionId('remote');
+
+        let nextActiveId;
+        if (exists(this.pendingActiveSessionId)) {
+            nextActiveId = this.pendingActiveSessionId;
+            this.pendingActiveSessionId = null;
+        } else if (this.remoteReady && exists(this.activeSessionId)) {
+            nextActiveId = this.activeSessionId;
+        } else if (exists(inviteSessionId)) {
+            nextActiveId = inviteSessionId;
+        } else if (exists(savedActiveId)) {
+            nextActiveId = savedActiveId;
+        } else if (exists(this.activeSessionId)) {
+            nextActiveId = this.activeSessionId;
+        } else {
+            nextActiveId = this.sessions[0].id;
+        }
+
+        const sessionChanged = !this.remoteReady || nextActiveId !== this.loadedSessionId;
+        this.activeSessionId = nextActiveId;
+        this.remoteReady = true;
+        this.writeActiveSessionId(this.activeSessionId, 'remote');
+
+        if (!sessionChanged && hasLocalUnsavedChanges) {
+            // Local edits haven't been flushed yet; keep them instead of the (older) remote copy.
+            this.persistActiveSessionToMemory();
+        } else if (sessionChanged) {
+            this.loadActiveSessionData();
+        } else {
+            const remote = this.getActiveSession()?.data || {};
+            const remoteSignature = stableStringify({
+                activeSessionId: this.activeSessionId,
+                people: remote.people || [],
+                expenses: remote.expenses || [],
+                conversions: remote.conversions || [],
+                smartSettlement: typeof remote.smartSettlement === 'boolean' ? remote.smartSettlement : true,
+                collectorPerson: remote.collectorPerson || null
+            });
+            if (remoteSignature !== this.getActiveSessionSignature()) {
+                // A collaborator changed something: reload data but keep any in-progress form input.
+                this.loadActiveSessionData({ preserveDraft: true });
+            }
+        }
+
+        this.render();
+    },
+
+    /**
+     * Switch to a session that was just created remotely. The Firestore listener may
+     * deliver the new document before or after the write promise resolves, so remember
+     * the target and let whichever happens last perform the switch.
+     */
+    switchToSessionWhenAvailable(sessionId) {
+        if (!sessionId) return;
+        if (this.sessions.some((session) => session.id === sessionId)) {
+            this.pendingActiveSessionId = null;
+            this.setActiveSession(sessionId);
+            return;
+        }
+        this.pendingActiveSessionId = sessionId;
     },
 
     queueRemoteSave() {
@@ -947,7 +1304,7 @@ const app = {
     },
 
     getActiveSessionSignature() {
-        return JSON.stringify({
+        return stableStringify({
             activeSessionId: this.activeSessionId,
             people: this.people,
             expenses: this.expenses,
@@ -988,6 +1345,16 @@ const app = {
         this.latestSessionPayloadSignature = signature;
     },
 
+    /** Firestore batches are capped at 500 writes; commit in chunks. */
+    async commitWriteOps(ops) {
+        const CHUNK = 450;
+        for (let i = 0; i < ops.length; i += CHUNK) {
+            const batch = this.db.batch();
+            ops.slice(i, i + CHUNK).forEach((op) => op(batch));
+            await batch.commit();
+        }
+    },
+
     async syncSessionScopedCollections(sessionId, data, memberProfiles) {
         if (!this.db || !sessionId) return;
 
@@ -998,57 +1365,51 @@ const app = {
         });
 
         const peopleSnapshot = await this.db.collection(FIRESTORE_COLLECTIONS.people).where('sessionId', '==', sessionId).get();
-        const peopleById = new Map(peopleSnapshot.docs.map((doc) => [doc.id, doc]));
         const desiredPeopleIds = new Set();
-        const peopleBatch = this.db.batch();
+        const peopleOps = [];
 
         (data.people || []).forEach((personName) => {
             const docId = `${sessionId}__${encodeURIComponent(String(personName)).slice(0, 120)}`;
             desiredPeopleIds.add(docId);
-            peopleBatch.set(
-                this.db.collection(FIRESTORE_COLLECTIONS.people).doc(docId),
-                {
-                    sessionId,
-                    name: personName,
-                    linkedUserId: reverseMemberMap.get(String(personName)) || null,
-                    updatedAt: Date.now()
-                },
-                { merge: true }
-            );
+            const ref = this.db.collection(FIRESTORE_COLLECTIONS.people).doc(docId);
+            const payload = {
+                sessionId,
+                name: personName,
+                linkedUserId: reverseMemberMap.get(String(personName)) || null,
+                updatedAt: Date.now()
+            };
+            peopleOps.push((batch) => batch.set(ref, payload, { merge: true }));
         });
 
-        peopleById.forEach((doc, docId) => {
-            if (!desiredPeopleIds.has(docId)) {
-                peopleBatch.delete(doc.ref);
+        peopleSnapshot.docs.forEach((doc) => {
+            if (!desiredPeopleIds.has(doc.id)) {
+                peopleOps.push((batch) => batch.delete(doc.ref));
             }
         });
-        await peopleBatch.commit();
+        await this.commitWriteOps(peopleOps);
 
         const expenseSnapshot = await this.db.collection(FIRESTORE_COLLECTIONS.expenses).where('sessionId', '==', sessionId).get();
-        const expenseById = new Map(expenseSnapshot.docs.map((doc) => [doc.id, doc]));
         const desiredExpenseIds = new Set();
-        const expenseBatch = this.db.batch();
+        const expenseOps = [];
 
         (data.expenses || []).forEach((expense) => {
             if (!expense?.id) return;
             desiredExpenseIds.add(expense.id);
-            expenseBatch.set(
-                this.db.collection(FIRESTORE_COLLECTIONS.expenses).doc(expense.id),
-                this.sanitizeForFirestore({
-                    ...expense,
-                    sessionId,
-                    updatedAt: Date.now()
-                }),
-                { merge: true }
-            );
+            const ref = this.db.collection(FIRESTORE_COLLECTIONS.expenses).doc(expense.id);
+            const payload = this.sanitizeForFirestore({
+                ...expense,
+                sessionId,
+                updatedAt: Date.now()
+            });
+            expenseOps.push((batch) => batch.set(ref, payload, { merge: true }));
         });
 
-        expenseById.forEach((doc, docId) => {
-            if (!desiredExpenseIds.has(docId)) {
-                expenseBatch.delete(doc.ref);
+        expenseSnapshot.docs.forEach((doc) => {
+            if (!desiredExpenseIds.has(doc.id)) {
+                expenseOps.push((batch) => batch.delete(doc.ref));
             }
         });
-        await expenseBatch.commit();
+        await this.commitWriteOps(expenseOps);
     },
 
     persistActiveSessionToMemory() {
@@ -1139,7 +1500,8 @@ const app = {
             const ref = this.db.collection(FIRESTORE_COLLECTIONS.sessions).doc(sessionId);
             const snapshot = await ref.get();
             if (!snapshot.exists) {
-                alert('Invite link is invalid or session no longer exists.');
+                this.clearInviteSessionIdFromUrl();
+                toast('This invite link is invalid or the session no longer exists.', { type: 'error' });
                 return;
             }
 
@@ -1148,9 +1510,8 @@ const app = {
             const memberProfiles = session.memberProfiles && typeof session.memberProfiles === 'object' ? session.memberProfiles : {};
 
             if (memberIds.includes(this.currentUser.uid)) {
-                this.activeSessionId = sessionId;
-                this.writeActiveSessionId(sessionId, 'remote');
                 this.clearInviteSessionIdFromUrl();
+                this.switchToSessionWhenAvailable(sessionId);
                 return;
             }
 
@@ -1158,7 +1519,9 @@ const app = {
             const sessionPeople = Array.isArray(sessionData.people) ? sessionData.people.map((name) => String(name).trim()).filter(Boolean) : [];
             const linkedPerson = await this.resolveInviteLinkedPerson(sessionPeople);
             if (!linkedPerson) {
-                alert('Joining cancelled. Please choose or enter a member name to continue.');
+                toast('Joining cancelled.', {
+                    action: { label: 'Try again', onClick: () => this.joinSessionByInvite(sessionId) }
+                });
                 return;
             }
 
@@ -1181,15 +1544,13 @@ const app = {
                 { merge: true }
             );
 
-            this.activeSessionId = sessionId;
-            this.writeActiveSessionId(sessionId, 'remote');
             this.clearInviteSessionIdFromUrl();
-            alert(`Joined session as "${linkedPerson}".`);
+            this.switchToSessionWhenAvailable(sessionId);
+            toast(`Joined "${session.name || 'session'}" as ${linkedPerson}.`, { type: 'success' });
         } catch (error) {
             console.error('Failed to join invited session:', error);
             const code = error?.code ? ` (${error.code})` : '';
-            const message = error?.message ? `\n${error.message}` : '';
-            alert(`Failed to join the session${code}.${message}`);
+            toast(`Failed to join the session${code}. ${error?.message || ''}`.trim(), { type: 'error' });
         } finally {
             this.joiningSessionId = null;
         }
@@ -1252,7 +1613,7 @@ const app = {
         const isOwner = session.ownerId === this.currentUser.uid;
         const isSelf = memberUid === this.currentUser.uid;
         if (!isOwner && !isSelf) {
-            alert('Only the host can rename other members.');
+            toast('Only the host can rename other members.', { type: 'error' });
             return;
         }
 
@@ -1274,7 +1635,7 @@ const app = {
         if (this.people.includes(previousName) && previousName !== nextName) {
             const renamed = this.renamePersonReferences(previousName, nextName, { allowMerge: shouldMerge });
             if (!renamed) {
-                alert('Could not rename this member.');
+                toast('Could not rename this member.', { type: 'error' });
                 return;
             }
         } else if (!this.people.includes(nextName)) {
@@ -1299,7 +1660,7 @@ const app = {
         await this.syncSessionScopedCollections(session.id, payloadData, updatedProfiles);
         this.latestSessionPayloadSignature = this.getActiveSessionSignature();
         this.render();
-        alert(`Renamed member to "${nextName}".`);
+        toast(`Renamed member to "${nextName}".`);
     },
 
     async removeSessionMember(uid) {
@@ -1308,11 +1669,11 @@ const app = {
         if (!this.db || !this.currentUser?.uid || !session || !memberUid) return;
 
         if (session.ownerId !== this.currentUser.uid) {
-            alert('Only the host can remove members.');
+            toast('Only the host can remove members.', { type: 'error' });
             return;
         }
         if (memberUid === session.ownerId) {
-            alert('Host account cannot be removed.');
+            toast('The host cannot be removed.', { type: 'error' });
             return;
         }
 
@@ -1343,7 +1704,7 @@ const app = {
 
         await this.syncSessionScopedCollections(session.id, this.getActiveSessionDataPayload(), updatedProfiles);
         this.render();
-        alert(`Removed "${memberName}" from the session.`);
+        toast(`Removed "${memberName}" from the session.`);
     },
 
     async promptForPersonLink(existingPeople, suggestedName = '') {
@@ -1431,7 +1792,8 @@ const app = {
         const typed = String(newNameInput.value || '').trim();
         const selected = form.querySelector('input[name="invitePersonExisting"]:checked');
         if (!typed && !selected) {
-            alert('Select an existing person or enter a new name.');
+            toast('Select an existing person or enter a new name.', { type: 'error' });
+            newNameInput.focus();
             return;
         }
 
@@ -1446,71 +1808,173 @@ const app = {
         return url.toString();
     },
 
-    async copyInviteLink() {
-        const inviteLink = this.getInviteLinkForActiveSession();
-        if (!inviteLink) return;
-
+    async copyText(text) {
         try {
-            await navigator.clipboard.writeText(inviteLink);
-            alert('Invite link copied.');
-            return;
+            await navigator.clipboard.writeText(text);
+            return true;
         } catch {}
 
-        const input = this.elements.inviteLinkInput;
-        if (!input) {
-            alert(`Copy failed. Share this link manually:\n${inviteLink}`);
-            return;
-        }
-
-        input.value = inviteLink;
-        input.focus();
-        input.select();
-
+        const helper = document.createElement('textarea');
+        helper.value = text;
+        helper.setAttribute('readonly', '');
+        helper.style.position = 'fixed';
+        helper.style.opacity = '0';
+        document.body.appendChild(helper);
+        helper.select();
         let copied = false;
         try {
             copied = document.execCommand('copy');
         } catch {
             copied = false;
         }
+        helper.remove();
+        return copied;
+    },
 
-        if (copied) {
-            alert('Invite link copied.');
+    async copyInviteLink() {
+        const inviteLink = this.getInviteLinkForActiveSession();
+        if (!inviteLink) return;
+
+        if (await this.copyText(inviteLink)) {
+            toast('Invite link copied.', { type: 'success' });
             return;
         }
 
-        alert(`Copy failed on this browser. Share this link manually:\n${inviteLink}`);
+        const input = this.elements.inviteLinkInput;
+        if (input) {
+            input.value = inviteLink;
+            input.focus();
+            input.select();
+        }
+        toast('Copy failed on this browser. Select the link and copy it manually.', { type: 'error' });
+    },
+
+    async shareInviteLink() {
+        const inviteLink = this.getInviteLinkForActiveSession();
+        if (!inviteLink) return;
+        const name = this.getActiveSession()?.name || 'our group';
+        try {
+            await navigator.share({ title: `Join ${name} on Ganan`, text: `Join "${name}" on Ganan to split expenses:`, url: inviteLink });
+        } catch (error) {
+            if (error?.name !== 'AbortError') {
+                this.copyInviteLink();
+            }
+        }
+    },
+
+    getSettlementsForDisplay() {
+        if (this.smartSettlement) return this.calculateSettlements();
+        if (!this.collectorPerson) return [];
+        return this.calculateSimpleSettlements(this.collectorPerson);
+    },
+
+    buildSettlementSummaryText() {
+        const sessionName = this.getActiveSession()?.name || 'Ganan';
+        const settlements = this.getSettlementsForDisplay();
+        const total = this.expenses.reduce((sum, expense) => sum + (Number(expense.amount) || 0), 0);
+        const lines = [`${sessionName} - settle up`, `Total spent: ${currencyFormatter.format(total)}`, ''];
+        if (settlements.length === 0) {
+            lines.push('Everyone is settled up.');
+        } else {
+            settlements.forEach((item) => {
+                lines.push(`- ${item.from} pays ${item.to}: ${currencyFormatter.format(item.amount)}`);
+            });
+        }
+        return lines.join('\n');
+    },
+
+    async shareSettlements() {
+        const text = this.buildSettlementSummaryText();
+        if (typeof navigator.share === 'function') {
+            try {
+                await navigator.share({ title: 'Settle up', text });
+                return;
+            } catch (error) {
+                if (error?.name === 'AbortError') return;
+            }
+        }
+        if (await this.copyText(text)) {
+            toast('Settlement summary copied. Paste it in your group chat.', { type: 'success' });
+        } else {
+            toast('Could not copy the summary on this browser.', { type: 'error' });
+        }
+    },
+
+    readAuthForm() {
+        const email = this.elements.authEmailInput?.value?.trim() || '';
+        const password = this.elements.authPasswordInput?.value || '';
+        if (!email) {
+            toast('Enter your email address.', { type: 'error' });
+            this.elements.authEmailInput?.focus();
+            return null;
+        }
+        if (!password) {
+            toast('Enter your password.', { type: 'error' });
+            this.elements.authPasswordInput?.focus();
+            return null;
+        }
+        return { email, password };
+    },
+
+    ensureAuthAvailable() {
+        if (this.auth) return true;
+        toast('Sign-in is unavailable right now (Firebase failed to load). Check your connection and reload.', { type: 'error' });
+        return false;
     },
 
     async signUpWithEmail() {
-        if (!this.auth) return;
-        const email = this.elements.authEmailInput?.value?.trim();
-        const password = this.elements.authPasswordInput?.value || '';
-        if (!email || !password) {
-            alert('Enter email and password.');
+        if (!this.ensureAuthAvailable()) return;
+        const credentials = this.readAuthForm();
+        if (!credentials) return;
+        if (credentials.password.length < 6) {
+            toast('Password must be at least 6 characters.', { type: 'error' });
             return;
         }
-        await this.auth.createUserWithEmailAndPassword(email, password);
+        await this.auth.createUserWithEmailAndPassword(credentials.email, credentials.password);
+        if (this.elements.authPasswordInput) this.elements.authPasswordInput.value = '';
+        toast('Account created. You are signed in.', { type: 'success' });
     },
 
     async loginWithEmail() {
-        if (!this.auth) return;
-        const email = this.elements.authEmailInput?.value?.trim();
-        const password = this.elements.authPasswordInput?.value || '';
-        if (!email || !password) {
-            alert('Enter email and password.');
+        if (!this.ensureAuthAvailable()) return;
+        const credentials = this.readAuthForm();
+        if (!credentials) return;
+        await this.auth.signInWithEmailAndPassword(credentials.email, credentials.password);
+        if (this.elements.authPasswordInput) this.elements.authPasswordInput.value = '';
+    },
+
+    async sendPasswordReset() {
+        if (!this.ensureAuthAvailable()) return;
+        const email = this.elements.authEmailInput?.value?.trim() || '';
+        if (!email) {
+            toast('Enter your email above, then tap "Forgot password?" again.', { type: 'error' });
+            this.elements.authEmailInput?.focus();
             return;
         }
-        await this.auth.signInWithEmailAndPassword(email, password);
+        await this.auth.sendPasswordResetEmail(email);
+        toast(`If an account exists for ${email}, a reset link is on its way.`, { type: 'success', duration: 5000 });
     },
 
     async loginWithGoogle() {
-        if (!this.auth) return;
+        if (!this.ensureAuthAvailable()) return;
         const provider = new firebase.auth.GoogleAuthProvider();
-        await this.auth.signInWithPopup(provider);
+        provider.setCustomParameters({ prompt: 'select_account' });
+        try {
+            await this.auth.signInWithPopup(provider);
+        } catch (error) {
+            // Popups are often blocked in installed PWAs and in-app browsers; fall back to a redirect.
+            if (error?.code === 'auth/popup-blocked' || error?.code === 'auth/operation-not-supported-in-this-environment') {
+                await this.auth.signInWithRedirect(provider);
+                return;
+            }
+            throw error;
+        }
     },
 
     async logout() {
         if (!this.auth) return;
+        const pending = this.flushPendingRemoteSave();
+        if (pending) await pending;
         await this.auth.signOut();
     },
 
@@ -1519,9 +1983,11 @@ const app = {
         return this.sessions.find((session) => session.id === this.activeSessionId) || null;
     },
 
-    loadActiveSessionData() {
+    loadActiveSessionData({ preserveDraft = false } = {}) {
         const session = this.getActiveSession();
         const data = session?.data || {};
+        const sameSession = this.loadedSessionId === (session?.id || null);
+        this.loadedSessionId = session?.id || null;
 
         const clone = (value, fallback) => {
             try {
@@ -1536,7 +2002,6 @@ const app = {
         this.conversions = clone(data.conversions, []);
         this.smartSettlement = typeof data.smartSettlement === 'boolean' ? data.smartSettlement : true;
         this.collectorPerson = data.collectorPerson || null;
-        this.latestSessionPayloadSignature = this.getActiveSessionSignature();
 
         this.migrateData();
 
@@ -1544,7 +2009,13 @@ const app = {
             this.collectorPerson = this.people[0];
         }
 
-        this.resetExpenseForm();
+        // Record what we loaded so the next save only writes when something really changed.
+        this.latestSessionPayloadSignature = this.getActiveSessionSignature();
+
+        const keepDraft = preserveDraft && sameSession;
+        if (!keepDraft || (this.editingExpenseId && !this.expenses.some((expense) => expense.id === this.editingExpenseId))) {
+            this.resetExpenseForm();
+        }
         this.conversionAllocationsContextKey = null;
         this.fxAllocationsContextKey = null;
         this.syncSettlementControls();
@@ -1555,7 +2026,9 @@ const app = {
 
         this.elements.smartSettlementToggle.checked = this.smartSettlement;
         this.elements.collectorGroup.hidden = this.smartSettlement;
-        this.elements.modeIndicator.textContent = this.smartSettlement ? '(Optimized)' : '(Simple Collection)';
+        this.elements.modeIndicator.textContent = this.smartSettlement
+            ? 'Fewest possible transfers between people'
+            : 'One person collects from and pays out to everyone';
 
         if (!this.smartSettlement && !this.collectorPerson && this.people.length > 0) {
             this.collectorPerson = this.people[0];
@@ -1566,10 +2039,23 @@ const app = {
         }
     },
 
+    flushPendingRemoteSave() {
+        if (!this.pendingSaveTimer) return null;
+        clearTimeout(this.pendingSaveTimer);
+        this.pendingSaveTimer = null;
+        return this.flushActiveSessionToFirestore().catch((error) => {
+            console.error('Failed to save session to Firestore:', error);
+        });
+    },
+
     setActiveSession(sessionId) {
         const nextId = String(sessionId || '').trim();
         if (!nextId || nextId === this.activeSessionId) return;
         if (!this.sessions.some((session) => session.id === nextId)) return;
+
+        // Make sure edits to the session we're leaving aren't lost.
+        this.persistActiveSessionToMemory();
+        this.flushPendingRemoteSave();
 
         this.activeSessionId = nextId;
         this.writeActiveSessionId(this.activeSessionId);
@@ -1606,6 +2092,10 @@ const app = {
             return;
         }
 
+        this.persistActiveSessionToMemory();
+        this.flushPendingRemoteSave();
+        this.pendingActiveSessionId = id;
+
         await this.db
             .collection(FIRESTORE_COLLECTIONS.sessions)
             .doc(id)
@@ -1625,8 +2115,7 @@ const app = {
                 }
             }));
 
-        this.activeSessionId = id;
-        this.writeActiveSessionId(id, 'remote');
+        this.switchToSessionWhenAvailable(id);
     },
 
     async renameActiveSession(name) {
@@ -1638,21 +2127,61 @@ const app = {
             session.name = trimmed;
             session.updatedAt = Date.now();
             this.render();
+            toast(`Renamed to "${trimmed}".`);
             return;
         }
+        session.name = trimmed;
+        this.renderSessions();
         await this.db.collection(FIRESTORE_COLLECTIONS.sessions).doc(session.id).set({ name: trimmed, updatedAt: Date.now() }, { merge: true });
+        toast(`Renamed to "${trimmed}".`);
+    },
+
+    isActiveSessionOwner() {
+        const session = this.getActiveSession();
+        if (!session || !this.currentUser) return true;
+        return !session.ownerId || session.ownerId === this.currentUser.uid;
+    },
+
+    async leaveActiveSession() {
+        const session = this.getActiveSession();
+        if (!this.db || !this.currentUser?.uid || !session) return;
+        if (this.isActiveSessionOwner()) {
+            toast('The host cannot leave their own session. Delete it instead.', { type: 'error' });
+            return;
+        }
+        if (!confirm(`Leave "${session.name}"? You will lose access until someone invites you again. The session data stays with the other members.`)) return;
+
+        const nextMemberIds = (Array.isArray(session.memberIds) ? session.memberIds : []).filter((uid) => uid !== this.currentUser.uid);
+        const updatedProfiles = { ...(session.memberProfiles && typeof session.memberProfiles === 'object' ? session.memberProfiles : {}) };
+        delete updatedProfiles[this.currentUser.uid];
+
+        if (this.pendingSaveTimer) {
+            clearTimeout(this.pendingSaveTimer);
+            this.pendingSaveTimer = null;
+        }
+
+        await this.db
+            .collection(FIRESTORE_COLLECTIONS.sessions)
+            .doc(session.id)
+            .set({ memberIds: nextMemberIds, memberProfiles: updatedProfiles, updatedAt: Date.now() }, { merge: true });
+        toast(`You left "${session.name}".`);
     },
 
     async deleteActiveSession() {
         if (this.sessions.length <= 1) {
-            alert('You must keep at least one session.');
+            toast('You must keep at least one session. Create another one first.', { type: 'error' });
             return;
         }
 
         const session = this.getActiveSession();
         if (!session) return;
 
-        if (!confirm(`Delete session "${session.name}"? This will remove its people, expenses, and conversions.`)) return;
+        if (!this.isActiveSessionOwner()) {
+            toast('Only the host can delete this session.', { type: 'error' });
+            return;
+        }
+
+        if (!confirm(`Delete session "${session.name}"? This will remove its people, expenses, and conversions for everyone. This cannot be undone.`)) return;
 
         if (!this.db || !this.currentUser?.uid) {
             const currentIndex = this.sessions.findIndex((item) => item.id === session.id);
@@ -1665,20 +2194,23 @@ const app = {
             this.writeActiveSessionId(this.activeSessionId, 'local');
             this.loadActiveSessionData();
             this.render();
+            toast(`Deleted "${session.name}".`);
             return;
         }
 
+        if (this.pendingSaveTimer) {
+            clearTimeout(this.pendingSaveTimer);
+            this.pendingSaveTimer = null;
+        }
+
         const peopleSnapshot = await this.db.collection(FIRESTORE_COLLECTIONS.people).where('sessionId', '==', session.id).get();
-        const peopleBatch = this.db.batch();
-        peopleSnapshot.forEach((doc) => peopleBatch.delete(doc.ref));
-        await peopleBatch.commit();
+        await this.commitWriteOps(peopleSnapshot.docs.map((doc) => (batch) => batch.delete(doc.ref)));
 
         const expenseSnapshot = await this.db.collection(FIRESTORE_COLLECTIONS.expenses).where('sessionId', '==', session.id).get();
-        const expenseBatch = this.db.batch();
-        expenseSnapshot.forEach((doc) => expenseBatch.delete(doc.ref));
-        await expenseBatch.commit();
+        await this.commitWriteOps(expenseSnapshot.docs.map((doc) => (batch) => batch.delete(doc.ref)));
 
         await this.db.collection(FIRESTORE_COLLECTIONS.sessions).doc(session.id).delete();
+        toast(`Deleted "${session.name}".`);
     },
 
     migrateData() {
@@ -1799,23 +2331,40 @@ const app = {
         this.expenses = [];
         this.conversions = [];
         this.balances = {};
-        this.editingIndex = null;
+        this.editingExpenseId = null;
         this.collectorPerson = null;
 
         this.resetExpenseForm();
         this.render();
+        toast('Session data cleared.');
     },
 
     resetExpenseForm() {
         this.elements.expenseForm.reset();
-        this.editingIndex = null;
+        this.editingExpenseId = null;
         this.fxAllocationsContextKey = null;
         this.elements.expenseCurrencyInput.value = BASE_CURRENCY;
         this.elements.fxRateInput.value = '';
         this.clearAllocations(this.elements.fxAllocationsContainer);
+        // New expenses are split between everyone by default.
+        this.elements.beneficiariesContainer.querySelectorAll('.beneficiary-checkbox').forEach((checkbox) => {
+            checkbox.checked = true;
+        });
+        const defaultPayer = this.getDefaultPayer();
+        if (defaultPayer) this.elements.payerSelect.value = defaultPayer;
         this.refreshExpenseFxUI();
+        this.updateSplitPreview();
         this.elements.submitExpenseBtn.textContent = 'Add Expense';
+        if (this.elements.expenseFormTitle) this.elements.expenseFormTitle.textContent = 'Add expense';
         this.elements.cancelEditBtn.hidden = true;
+    },
+
+    /** The signed-in user's linked person in a shared session, if any. */
+    getDefaultPayer() {
+        const uid = this.currentUser?.uid;
+        if (!uid) return '';
+        const linked = String(this.getActiveSession()?.memberProfiles?.[uid] || '').trim();
+        return linked && this.people.includes(linked) ? linked : '';
     },
 
     render() {
@@ -1833,11 +2382,57 @@ const app = {
         this.save();
     },
 
+    onPageShown(pageId) {
+        if (pageId === 'add-expense' && !this.editingExpenseId && !this.elements.amountInput.value && this.people.length > 0) {
+            // Focus the amount on larger screens only; on phones it would pop the keyboard over the form.
+            if (window.matchMedia && window.matchMedia('(min-width: 900px)').matches) {
+                this.elements.amountInput.focus({ preventScroll: true });
+            }
+        }
+    },
+
+    avatarHtml(name, size = '') {
+        return `<span class="avatar${size ? ` avatar-${size}` : ''}" style="--avatar-hue:${avatarHue(name)}" aria-hidden="true">${this.escape(initials(name))}</span>`;
+    },
+
     renderHomeStats() {
-        const total = this.expenses.reduce((sum, expense) => sum + expense.amount, 0);
+        const total = this.expenses.reduce((sum, expense) => sum + (Number(expense.amount) || 0), 0);
+        const settlements = this.getSettlementsForDisplay();
+        const sessionName = this.getActiveSession()?.name || 'Session';
+
         this.elements.statPeople.textContent = String(this.people.length);
         this.elements.statExpenses.textContent = String(this.expenses.length);
         this.elements.statTotal.textContent = currencyFormatter.format(total);
+        if (this.elements.statSettlements) this.elements.statSettlements.textContent = String(settlements.length);
+        if (this.elements.homeTitle) this.elements.homeTitle.textContent = sessionName;
+        if (this.elements.sessionChipName) this.elements.sessionChipName.textContent = sessionName;
+
+        const hasPeople = this.people.length >= 2;
+        const hasExpenses = this.expenses.length > 0;
+        const { onboardingCard, stepPeople, stepExpense, stepSettle } = this.elements;
+        if (onboardingCard) {
+            onboardingCard.hidden = hasPeople && hasExpenses;
+            stepPeople?.classList.toggle('done', hasPeople);
+            stepExpense?.classList.toggle('done', hasExpenses);
+            stepSettle?.classList.toggle('done', false);
+        }
+
+        const { homeSettleCard, homeSettlePreview, homeRecentCard, homeRecentList } = this.elements;
+        if (homeSettleCard && homeSettlePreview) {
+            homeSettleCard.hidden = !hasExpenses;
+            homeSettlePreview.innerHTML =
+                settlements.length === 0
+                    ? this.allSettledHtml()
+                    : `<div class="mini-list">${settlements.slice(0, 3).map((item) => this.settlementItemHtml(item)).join('')}</div>${
+                          settlements.length > 3 ? `<p class="hint">+${settlements.length - 3} more</p>` : ''
+                      }`;
+        }
+
+        if (homeRecentCard && homeRecentList) {
+            homeRecentCard.hidden = !hasExpenses;
+            const recent = this.getExpensesNewestFirst().slice(0, 3);
+            homeRecentList.innerHTML = `<div class="mini-list">${recent.map((expense) => this.expenseCardHtml(expense, { actions: false })).join('')}</div>`;
+        }
     },
 
     renderSessions() {
@@ -1847,17 +2442,16 @@ const app = {
 
         if (this.elements.sessionMetaText) {
             this.elements.sessionMetaText.textContent = this.currentUser
-                ? 'Synced mode: you are viewing Firebase sessions. Local sessions stay separate until you upload them.'
-                : 'Local mode: sessions are saved on this device only. Sign in to sync with Firebase.';
+                ? 'Synced: these sessions live in your account. Sessions saved on this device stay separate until you upload them from Account.'
+                : 'Saved on this device only. Sign in to sync and share sessions.';
         }
 
-        const previousValue = select.value;
         const options = this.sessions
             .map((session) => `<option value="${this.escape(session.id)}">${this.escape(session.name || 'Session')}</option>`)
             .join('');
 
         select.innerHTML = options || '<option value="">No sessions</option>';
-        select.value = this.activeSessionId || previousValue || (this.sessions[0]?.id || '');
+        select.value = this.activeSessionId || this.sessions[0]?.id || '';
 
         const active = this.getActiveSession();
         if (!active) {
@@ -1867,11 +2461,20 @@ const app = {
             return;
         }
 
+        const isOwner = this.isActiveSessionOwner();
         if (this.elements.deleteSessionBtn) {
+            this.elements.deleteSessionBtn.hidden = !isOwner;
             this.elements.deleteSessionBtn.disabled = this.sessions.length <= 1;
+            this.elements.deleteSessionBtn.title = this.sessions.length <= 1 ? 'You must keep at least one session' : '';
+        }
+        if (this.elements.leaveSessionBtn) {
+            this.elements.leaveSessionBtn.hidden = isOwner || !this.currentUser;
         }
         if (this.elements.inviteGroup) {
             this.elements.inviteGroup.hidden = !this.currentUser;
+        }
+        if (this.elements.shareInviteBtn) {
+            this.elements.shareInviteBtn.hidden = typeof navigator.share !== 'function';
         }
         if (this.elements.memberManagementGroup) {
             this.elements.memberManagementGroup.hidden = !this.currentUser;
@@ -1879,81 +2482,122 @@ const app = {
         if (this.elements.inviteLinkInput) {
             this.elements.inviteLinkInput.value = this.getInviteLinkForActiveSession();
         }
+        if (this.elements.renameSessionNameInput && document.activeElement !== this.elements.renameSessionNameInput) {
+            this.elements.renameSessionNameInput.placeholder = active.name || 'New name';
+        }
 
-        const total = this.expenses.reduce((sum, expense) => sum + expense.amount, 0);
-        const createdLabel = active.createdAt ? new Date(active.createdAt).toLocaleString() : '-';
+        const total = this.expenses.reduce((sum, expense) => sum + (Number(expense.amount) || 0), 0);
+        const createdLabel = active.createdAt ? new Date(active.createdAt).toLocaleDateString() : '-';
         const updatedLabel = active.updatedAt ? new Date(active.updatedAt).toLocaleString() : '-';
         const memberCount = Array.isArray(active.memberIds) ? active.memberIds.length : 0;
+        const stats = [
+            ['People', this.people.length],
+            ['Expenses', this.expenses.length],
+            ['Total', currencyFormatter.format(total)]
+        ];
+        if (this.currentUser) stats.push(['Members', memberCount]);
 
         container.innerHTML = `
-            <div class="stats-grid" aria-label="Session summary">
-                <div class="stat-card">
-                    <p class="stat-label">People</p>
-                    <p class="stat-value">${this.people.length}</p>
-                </div>
-                <div class="stat-card">
-                    <p class="stat-label">Expenses</p>
-                    <p class="stat-value">${this.expenses.length}</p>
-                </div>
-                <div class="stat-card">
-                    <p class="stat-label">Total (LKR)</p>
-                    <p class="stat-value">${currencyFormatter.format(total)}</p>
-                </div>
-                <div class="stat-card">
-                    <p class="stat-label">Members</p>
-                    <p class="stat-value">${memberCount}</p>
-                </div>
+            <div class="session-stats" aria-label="Session summary">
+                ${stats
+                    .map(
+                        ([label, value]) => `
+                    <div class="session-stat">
+                        <p class="session-stat-label">${label}</p>
+                        <p class="session-stat-value">${this.escape(String(value))}</p>
+                    </div>`
+                    )
+                    .join('')}
             </div>
-            <p class="text-muted text-small">Created: ${this.escape(createdLabel)}  -  Updated: ${this.escape(updatedLabel)}</p>
+            <p class="session-dates">Created ${this.escape(createdLabel)} · Updated ${this.escape(updatedLabel)}</p>
         `;
+
         if (this.currentUser && this.elements.memberListContainer) {
             const memberIds = Array.isArray(active.memberIds) ? active.memberIds : [];
-            const isOwner = active.ownerId === this.currentUser.uid;
 
             this.elements.memberListContainer.innerHTML =
                 memberIds.length === 0
                     ? '<p class="empty-message">No members found</p>'
-                    : memberIds
+                    : `<ul class="list">${memberIds
                           .map((uid) => {
                               const displayName = this.getSessionMemberDisplayName(uid, active);
                               const isMemberOwner = uid === active.ownerId;
                               const isSelf = uid === this.currentUser.uid;
                               const canRename = isOwner || isSelf;
                               const canRemove = isOwner && !isMemberOwner;
-                              const badges = [isMemberOwner ? 'Host' : null, isSelf ? 'You' : null].filter(Boolean).join(' • ');
+                              const tags = [
+                                  isMemberOwner ? '<span class="tag tag-primary">Host</span>' : '',
+                                  isSelf ? '<span class="tag">You</span>' : ''
+                              ].join('');
 
                               return `
-                                <div class="list-item">
-                                    <span>${this.escape(displayName)}${badges ? ` <small class="text-muted">(${this.escape(badges)})</small>` : ''}</span>
-                                    <div class="member-actions">
-                                        <button class="btn-edit" data-action="rename-member" data-uid="${this.escape(uid)}" type="button" ${canRename ? '' : 'disabled'}>Rename</button>
-                                        <button class="btn-remove" data-action="remove-member" data-uid="${this.escape(uid)}" type="button" ${canRemove ? '' : 'disabled'}>Remove</button>
+                                <li class="list-item">
+                                    ${this.avatarHtml(displayName)}
+                                    <div class="list-item-body">
+                                        <span class="list-item-title">${this.escape(displayName)}${tags}</span>
                                     </div>
-                                </div>
+                                    <div class="member-actions">
+                                        ${
+                                            canRename
+                                                ? `<button class="icon-btn" data-action="rename-member" data-uid="${this.escape(uid)}" type="button" aria-label="Rename ${this.escape(displayName)}" title="Rename"><svg class="icon"><use href="#i-edit"/></svg></button>`
+                                                : ''
+                                        }
+                                        ${
+                                            canRemove
+                                                ? `<button class="icon-btn danger" data-action="remove-member" data-uid="${this.escape(uid)}" type="button" aria-label="Remove ${this.escape(displayName)}" title="Remove"><svg class="icon"><use href="#i-trash"/></svg></button>`
+                                                : ''
+                                        }
+                                    </div>
+                                </li>
                               `;
                           })
-                          .join('');
+                          .join('')}</ul>`;
         }
     },
 
     renderPeople() {
+        if (this.elements.peopleCount) this.elements.peopleCount.textContent = String(this.people.length);
+
         if (this.people.length === 0) {
-            this.elements.peopleList.innerHTML = '<p class="empty-message">No people added yet</p>';
+            this.elements.peopleList.innerHTML = `
+                <li class="empty-state">
+                    <svg class="icon" aria-hidden="true"><use href="#i-users"/></svg>
+                    <strong>No people yet</strong>
+                    <span>Add everyone who shares costs in this session.</span>
+                </li>`;
             return;
         }
 
+        const balances = this.calculateBalances();
+        const paidTotals = {};
+        this.expenses.forEach((expense) => {
+            paidTotals[expense.payer] = (paidTotals[expense.payer] || 0) + (Number(expense.amount) || 0);
+        });
+
         this.elements.peopleList.innerHTML = this.people
-            .map(
-                (person) => `
+            .map((person) => {
+                const balance = balances[person] || 0;
+                const paid = paidTotals[person] || 0;
+                const status =
+                    balance > EPSILON
+                        ? `is owed ${currencyFormatter.format(balance)}`
+                        : balance < -EPSILON
+                        ? `owes ${currencyFormatter.format(Math.abs(balance))}`
+                        : 'settled up';
+                return `
                     <li class="list-item">
-                        <span>${this.escape(person)}</span>
-                        <div class="member-actions">
-                            <button class="btn-edit" data-action="rename-person" data-person="${this.escape(person)}" type="button">Rename</button>
-                            <button class="btn-remove" data-action="remove-person" data-person="${this.escape(person)}" type="button">Remove</button>
+                        ${this.avatarHtml(person)}
+                        <div class="list-item-body">
+                            <span class="list-item-title">${this.escape(person)}</span>
+                            <span class="list-item-sub">Paid ${currencyFormatter.format(paid)} · ${status}</span>
+                        </div>
+                        <div class="list-item-actions">
+                            <button class="icon-btn" data-action="rename-person" data-person="${this.escape(person)}" type="button" aria-label="Rename ${this.escape(person)}" title="Rename"><svg class="icon"><use href="#i-edit"/></svg></button>
+                            <button class="icon-btn danger" data-action="remove-person" data-person="${this.escape(person)}" type="button" aria-label="Remove ${this.escape(person)}" title="Remove"><svg class="icon"><use href="#i-trash"/></svg></button>
                         </div>
                     </li>
-                `
-            )
+                `;
+            })
             .join('');
     },
 
@@ -1971,7 +2615,12 @@ const app = {
         this.elements.collectorSelect.innerHTML = buildOptions('Select person to collect');
         this.elements.conversionPersonSelect.innerHTML = buildOptions('Select person');
 
-        if (previousPayer) this.elements.payerSelect.value = previousPayer;
+        if (previousPayer && this.people.includes(previousPayer)) {
+            this.elements.payerSelect.value = previousPayer;
+        } else if (!this.editingExpenseId) {
+            const defaultPayer = this.getDefaultPayer();
+            if (defaultPayer) this.elements.payerSelect.value = defaultPayer;
+        }
         if (previousCollector) this.elements.collectorSelect.value = previousCollector;
         if (previousConversionPerson) this.elements.conversionPersonSelect.value = previousConversionPerson;
 
@@ -1979,18 +2628,56 @@ const app = {
             this.elements.collectorSelect.value = this.collectorPerson;
         }
 
+        // Preserve the user's beneficiary selection across re-renders (e.g. a sync
+        // update arriving while they fill the form). New people default to selected
+        // unless an existing expense is being edited.
+        const previousChecks = new Map();
+        this.elements.beneficiariesContainer.querySelectorAll('.beneficiary-checkbox').forEach((checkbox) => {
+            previousChecks.set(checkbox.value, checkbox.checked);
+        });
+        const editing = this.editingExpenseId ? this.expenses.find((expense) => expense.id === this.editingExpenseId) : null;
+
         this.elements.beneficiariesContainer.innerHTML = this.people
-            .map(
-                (person) => `
-                    <label class="checkbox-label">
-                        <input type="checkbox" value="${this.escape(person)}" class="beneficiary-checkbox">
+            .map((person) => {
+                const checked = previousChecks.has(person) ? previousChecks.get(person) : editing ? editing.for.includes(person) : true;
+                return `
+                    <label class="chip">
+                        <input type="checkbox" value="${this.escape(person)}" class="beneficiary-checkbox"${checked ? ' checked' : ''}>
                         <span>${this.escape(person)}</span>
                     </label>
-                `
-            )
+                `;
+            })
             .join('');
 
+        const noPeople = this.people.length === 0;
+        if (this.elements.expenseNoPeopleNotice) this.elements.expenseNoPeopleNotice.hidden = !noPeople;
+
         this.refreshExpenseFxUI();
+        this.updateSplitPreview();
+    },
+
+    updateSplitPreview() {
+        const preview = this.elements.splitPreview;
+        if (!preview) return;
+        const checked = this.elements.beneficiariesContainer.querySelectorAll('.beneficiary-checkbox:checked').length;
+        const currency = normalizeCurrency(this.elements.expenseCurrencyInput.value);
+        const amount = Number.parseFloat(this.elements.amountInput.value);
+
+        if (this.people.length === 0) {
+            preview.textContent = '';
+            return;
+        }
+        if (checked === 0) {
+            preview.textContent = 'Select at least one person.';
+            return;
+        }
+        if (!Number.isFinite(amount) || amount <= 0) {
+            preview.textContent = `Split equally between ${checked} ${checked === 1 ? 'person' : 'people'}.`;
+            return;
+        }
+        preview.innerHTML = `<strong>${this.escape(formatMoney(amount / checked, currency))}</strong> each · ${checked} ${
+            checked === 1 ? 'person' : 'people'
+        }`;
     },
 
     renderConversionForm() {
@@ -1998,9 +2685,8 @@ const app = {
     },
 
     getEditingExpenseId() {
-        if (this.editingIndex === null) return null;
-        const expense = this.expenses[this.editingIndex];
-        return expense?.id || null;
+        if (!this.editingExpenseId) return null;
+        return this.expenses.some((expense) => expense.id === this.editingExpenseId) ? this.editingExpenseId : null;
     },
 
     getAllocationsMapFromSources(sources) {
@@ -2272,40 +2958,27 @@ const app = {
             totals.set(key, existing);
         });
 
-        const rows = Array.from(totals.values())
+        const cards = Array.from(totals.values())
             .filter((row) => row.remaining > EPSILON)
             .sort((a, b) => a.person.localeCompare(b.person) || a.currency.localeCompare(b.currency))
             .map((row) => {
                 const effectiveRate = row.remaining > 0 ? row.lkrValue / row.remaining : 0;
                 return `
-                    <tr>
-                        <td data-label="Person:">${this.escape(row.person)}</td>
-                        <td data-label="Currency:">${this.escape(row.currency)}</td>
-                        <td data-label="Remaining:">${formatMoney(row.remaining, row.currency)}</td>
-                        <td data-label="Rate:">${row.lkrValue > 0 ? `${roundMoney(effectiveRate)} LKR/${this.escape(row.currency)}` : '-'}</td>
-                        <td data-label="Value:">${formatMoney(roundMoney(row.lkrValue), BASE_CURRENCY)}</td>
-                    </tr>
+                    <div class="data-card">
+                        <div class="data-card-head">
+                            <span class="data-card-title">${this.escape(row.person)}</span>
+                            <span class="data-card-value">${formatMoney(row.remaining, row.currency)}</span>
+                        </div>
+                        <dl class="data-grid">
+                            <div><dt>Avg. rate</dt><dd>${row.lkrValue > 0 ? `${roundMoney(effectiveRate)} LKR/${this.escape(row.currency)}` : '-'}</dd></div>
+                            <div><dt>Value</dt><dd>${formatMoney(roundMoney(row.lkrValue), BASE_CURRENCY)}</dd></div>
+                        </dl>
+                    </div>
                 `;
             })
             .join('');
 
-        container.innerHTML =
-            rows.length === 0
-                ? '<p class="empty-message">No holdings yet</p>'
-                : `
-                    <table class="expense-table">
-                        <thead>
-                            <tr>
-                                <th>Person</th>
-                                <th>Currency</th>
-                                <th>Remaining</th>
-                                <th>Rate</th>
-                                <th>Value (LKR)</th>
-                            </tr>
-                        </thead>
-                        <tbody>${rows}</tbody>
-                    </table>
-                `;
+        container.innerHTML = cards || '<p class="empty-message">No holdings yet</p>';
     },
 
     renderConversionList() {
@@ -2318,73 +2991,91 @@ const app = {
         }
 
         const used = this.computeConversionUsage();
-        const rows = this.conversions
+        container.innerHTML = this.conversions
             .slice()
             .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
             .map((conversion) => {
-                const remaining = Math.max(0, (Number(conversion?.to?.amount) || 0) - (used[conversion.id] || 0));
+                const usedAmount = used[conversion.id] || 0;
+                const remaining = Math.max(0, (Number(conversion?.to?.amount) || 0) - usedAmount);
                 const rate = this.getConversionLotRate(conversion);
                 const toCurrency = normalizeCurrency(conversion?.to?.currency);
                 const rateLabel = rate === null ? '-' : `${roundMoney(rate)} LKR/${toCurrency}`;
-                const dateLabel = conversion.createdAt ? new Date(conversion.createdAt).toLocaleString() : '-';
-                const note = conversion.note ? `<div class="text-muted text-small">${this.escape(conversion.note)}</div>` : '';
+                const dateLabel = conversion.createdAt ? new Date(conversion.createdAt).toLocaleDateString() : '';
+                const note = conversion.note ? ` · ${this.escape(conversion.note)}` : '';
+                const inUse = usedAmount > EPSILON;
 
                 return `
-                    <tr>
-                        <td data-label="Person:">${this.escape(conversion.person)}<div class="text-muted text-small">${this.escape(dateLabel)}</div></td>
-                        <td data-label="From:">${formatMoney(conversion.from.amount, conversion.from.currency)}</td>
-                        <td data-label="To:">${formatMoney(conversion.to.amount, conversion.to.currency)}${note}</td>
-                        <td data-label="Cost:">${formatMoney(roundMoney(conversion.lkrCost), BASE_CURRENCY)}</td>
-                        <td data-label="Rate:">${this.escape(rateLabel)}</td>
-                        <td data-label="Remaining:">${formatMoney(remaining, conversion.to.currency)}</td>
-                        <td data-label="">
-                            <button class="btn-delete btn-conversion-delete" data-conv-id="${this.escape(conversion.id)}" type="button">Delete</button>
-                        </td>
-                    </tr>
+                    <div class="data-card">
+                        <div class="data-card-head">
+                            <span class="data-card-title">${formatMoney(conversion.from.amount, conversion.from.currency)} → ${formatMoney(
+                    conversion.to.amount,
+                    conversion.to.currency
+                )}</span>
+                            <button class="icon-btn danger btn-conversion-delete" data-conv-id="${this.escape(conversion.id)}" type="button" aria-label="Delete conversion" title="${
+                    inUse ? 'Used by an expense; cannot delete' : 'Delete'
+                }"${inUse ? ' disabled' : ''}><svg class="icon"><use href="#i-trash"/></svg></button>
+                        </div>
+                        <p class="text-muted text-small">${this.escape(conversion.person)}${dateLabel ? ` · ${this.escape(dateLabel)}` : ''}${note}</p>
+                        <dl class="data-grid">
+                            <div><dt>Cost</dt><dd>${formatMoney(roundMoney(conversion.lkrCost), BASE_CURRENCY)}</dd></div>
+                            <div><dt>Rate</dt><dd>${this.escape(rateLabel)}</dd></div>
+                            <div><dt>Remaining</dt><dd>${formatMoney(remaining, conversion.to.currency)}</dd></div>
+                        </dl>
+                    </div>
                 `;
             })
             .join('');
-
-        container.innerHTML = `
-            <table class="expense-table">
-                <thead>
-                    <tr>
-                        <th>Person</th>
-                        <th>From</th>
-                        <th>To</th>
-                        <th>Cost (LKR)</th>
-                        <th>Rate</th>
-                        <th>Remaining</th>
-                        <th>Action</th>
-                    </tr>
-                </thead>
-                <tbody>${rows}</tbody>
-            </table>
-        `;
     },
 
-    renderExpenseAmountCell(expense) {
+    getExpensesNewestFirst() {
+        return this.expenses
+            .map((expense, index) => ({ expense, index }))
+            .sort((a, b) => (b.expense.createdAt || 0) - (a.expense.createdAt || 0) || b.index - a.index)
+            .map(({ expense }) => expense);
+    },
+
+    expenseCardHtml(expense, { actions = true } = {}) {
         const original = this.getExpenseOriginal(expense);
         const base = Number(expense.amount) || 0;
-
-        if (normalizeCurrency(original.currency) === BASE_CURRENCY) {
-            return formatMoney(base, BASE_CURRENCY);
+        const isForeign = normalizeCurrency(original.currency) !== BASE_CURRENCY;
+        const count = expense.for.length;
+        const perShare = count > 0 ? base / count : 0;
+        const everyone = count === this.people.length && count > 1;
+        const splitLabel = everyone ? `Everyone (${count})` : expense.for.join(', ');
+        const dateLabel = formatRelativeDate(expense.createdAt);
+        const fxDetails = actions && Array.isArray(expense?.fx?.sources) && expense.fx.sources.length > 0 ? this.renderFxSourcesDetails(expense) : '';
+        let originalLabel = '';
+        if (isForeign) {
+            let rateLabel = '';
+            if (expense?.fx?.method === 'manual' && Number(expense?.fx?.rateToBase) > 0) {
+                rateLabel = ` @ ${roundMoney(Number(expense.fx.rateToBase))}`;
+            } else if (original.amount > 0) {
+                rateLabel = ` @ ${roundMoney(base / original.amount)}`;
+            }
+            originalLabel = `<span class="expense-original">${formatMoney(original.amount, original.currency)}${this.escape(rateLabel)}</span>`;
         }
-
-        const method = expense?.fx?.method;
-        let rateLabel = '';
-        if (method === 'manual' && Number.isFinite(Number(expense?.fx?.rateToBase)) && Number(expense.fx.rateToBase) > 0) {
-            rateLabel = `${roundMoney(Number(expense.fx.rateToBase))} LKR/${normalizeCurrency(original.currency)}`;
-        } else if (original.amount > 0) {
-            rateLabel = `${roundMoney(base / original.amount)} LKR/${normalizeCurrency(original.currency)}`;
-        }
-
-        const details = Array.isArray(expense?.fx?.sources) && expense.fx.sources.length > 0 ? this.renderFxSourcesDetails(expense) : '';
 
         return `
-            <div>${formatMoney(base, BASE_CURRENCY)}</div>
-            <div class="text-muted text-small">${formatMoney(original.amount, original.currency)}  -  ${this.escape(rateLabel)}</div>
-            ${details}
+            <article class="expense-card" data-expense-id="${this.escape(expense.id)}">
+                ${this.avatarHtml(expense.payer)}
+                <div class="expense-main">
+                    <div class="expense-title">${this.escape(expense.description)}</div>
+                    <div class="expense-meta">${this.escape(expense.payer)} paid${dateLabel ? ` · ${this.escape(dateLabel)}` : ''}</div>
+                </div>
+                <div class="expense-amount">${formatMoney(base, BASE_CURRENCY)}${originalLabel}</div>
+                ${
+                    actions
+                        ? `<div class="expense-footer">
+                    <span class="expense-split">For ${this.escape(splitLabel)}${count > 1 ? ` · ${currencyFormatter.format(perShare)} each` : ''}</span>
+                    <div class="expense-actions">
+                        <button class="icon-btn btn-edit" data-action="edit-expense" data-expense-id="${this.escape(expense.id)}" type="button" aria-label="Edit expense" title="Edit"><svg class="icon"><use href="#i-edit"/></svg></button>
+                        <button class="icon-btn danger btn-delete" data-action="delete-expense" data-expense-id="${this.escape(expense.id)}" type="button" aria-label="Delete expense" title="Delete"><svg class="icon"><use href="#i-trash"/></svg></button>
+                    </div>
+                </div>`
+                        : ''
+                }
+                ${fxDetails}
+            </article>
         `;
     },
 
@@ -2417,66 +3108,55 @@ const app = {
 
         if (!items) return '';
         return `
-            <details class="text-small">
-                <summary class="text-muted">Conversions</summary>
+            <details>
+                <summary class="text-muted">Conversions used</summary>
                 <ul class="fx-breakdown">${items}</ul>
             </details>
         `;
     },
 
     renderExpenseList() {
+        const container = this.elements.expenseListContainer;
+        if (this.elements.expenseSearchWrap) this.elements.expenseSearchWrap.hidden = this.expenses.length < 5;
+
         if (this.expenses.length === 0) {
-            this.elements.expenseListContainer.innerHTML = '<p class="empty-message">No expenses yet</p>';
+            container.innerHTML = `
+                <div class="empty-state">
+                    <svg class="icon" aria-hidden="true"><use href="#i-receipt"/></svg>
+                    <strong>No expenses yet</strong>
+                    <span>${this.people.length < 2 ? 'Add people first, then log what each person paid.' : 'Log the first thing someone paid for.'}</span>
+                    <button class="btn btn-sm btn-primary" data-goto="${this.people.length < 2 ? 'people' : 'add-expense'}" type="button">${
+                this.people.length < 2 ? 'Add people' : 'Add expense'
+            }</button>
+                </div>`;
             return;
         }
 
-        const rows = this.expenses
-            .map((expense, index) => {
-                const beneficiaries = expense.for.join(', ');
-                const count = expense.for.length;
-                const perShare = count > 0 ? (Number(expense.amount) || 0) / count : 0;
-                const shareNote =
-                    count > 0
-                        ? `<div class="text-muted text-small">${currencyFormatter.format(perShare)} each × ${count}</div>`
-                        : '';
-                return `
-                    <tr>
-                        <td data-label="Payer:">${this.escape(expense.payer)}</td>
-                        <td data-label="Amount:">${this.renderExpenseAmountCell(expense)}</td>
-                        <td data-label="Description:">${this.escape(expense.description)}</td>
-                        <td data-label="For:">${this.escape(beneficiaries)}${shareNote}</td>
-                        <td data-label="">
-                            <div class="btn-group">
-                                <button class="btn-edit" data-idx="${index}" type="button">Edit</button>
-                                <button class="btn-delete" data-idx="${index}" type="button">Delete</button>
-                            </div>
-                        </td>
-                    </tr>
-                `;
-            })
-            .join('');
+        const query = this.expenseSearch.trim().toLowerCase();
+        const visible = this.getExpensesNewestFirst().filter((expense) => {
+            if (!query) return true;
+            return [expense.description, expense.payer, ...expense.for].some((value) => String(value).toLowerCase().includes(query));
+        });
 
-        this.elements.expenseListContainer.innerHTML = `
-            <table class="expense-table">
-                <thead>
-                    <tr>
-                        <th>Payer</th>
-                        <th>Amount</th>
-                        <th>Description</th>
-                        <th>Beneficiaries</th>
-                        <th>Action</th>
-                    </tr>
-                </thead>
-                <tbody>${rows}</tbody>
-            </table>
-        `;
+        const total = this.expenses.reduce((sum, expense) => sum + (Number(expense.amount) || 0), 0);
+        const summary = `
+            <div class="expense-summary">
+                <span>${this.expenses.length} expense${this.expenses.length === 1 ? '' : 's'}</span>
+                <span>Total <strong>${currencyFormatter.format(total)}</strong></span>
+            </div>`;
+
+        container.innerHTML =
+            summary +
+            (visible.length === 0
+                ? '<p class="empty-message">No expenses match your search</p>'
+                : visible.map((expense) => this.expenseCardHtml(expense)).join(''));
     },
 
-    editExpense(index) {
-        const expense = this.expenses[index];
+    editExpense(expenseId) {
+        const expense = this.expenses.find((item) => item.id === expenseId);
         if (!expense) return;
 
-        this.editingIndex = index;
+        this.editingExpenseId = expense.id;
         this.elements.payerSelect.value = expense.payer;
 
         const original = this.getExpenseOriginal(expense);
@@ -2498,18 +3178,22 @@ const app = {
 
         this.refreshExpenseFxUI();
 
-        document.querySelectorAll('.beneficiary-checkbox').forEach((checkbox) => {
+        this.elements.beneficiariesContainer.querySelectorAll('.beneficiary-checkbox').forEach((checkbox) => {
             checkbox.checked = expense.for.includes(checkbox.value);
         });
+        this.updateSplitPreview();
 
-        this.elements.submitExpenseBtn.textContent = 'Update Expense';
+        this.elements.submitExpenseBtn.textContent = 'Save Changes';
+        if (this.elements.expenseFormTitle) this.elements.expenseFormTitle.textContent = 'Edit expense';
         this.elements.cancelEditBtn.hidden = false;
 
         showPage('add-expense');
     },
 
     cancelEdit() {
+        const wasEditing = !!this.editingExpenseId;
         this.resetExpenseForm();
+        if (wasEditing) showPage('expenses');
     },
 
     getBalanceBreakdown(person) {
@@ -2543,14 +3227,12 @@ const app = {
         const fmt = (value) => currencyFormatter.format(value);
 
         const paidLines = paid
-            .map((item) => `<li><span>Paid: ${this.escape(item.description)}</span><span>+${fmt(item.amount)}</span></li>`)
+            .map((item) => `<li><span>Paid · ${this.escape(item.description)}</span><span>+${fmt(item.amount)}</span></li>`)
             .join('');
         const shareLines = shares
             .map(
                 (item) =>
-                    `<li><span>Share: ${this.escape(item.description)} (${fmt(item.amount)} ÷ ${item.count})</span><span>−${fmt(
-                        item.share
-                    )}</span></li>`
+                    `<li><span>Share · ${this.escape(item.description)} (${fmt(item.amount)} ÷ ${item.count})</span><span>−${fmt(item.share)}</span></li>`
             )
             .join('');
 
@@ -2569,63 +3251,100 @@ const app = {
 
     renderBalances() {
         const balances = this.calculateBalances();
-        const displayableBalances = Object.entries(balances)
-            .filter(([, balance]) => Math.abs(balance) > EPSILON)
-            .sort((a, b) => b[1] - a[1]);
+        const entries = Object.entries(balances);
+        const displayableBalances = entries.filter(([, balance]) => Math.abs(balance) > EPSILON).sort((a, b) => b[1] - a[1]);
+        const settled = entries.filter(([, balance]) => Math.abs(balance) <= EPSILON).map(([person]) => person);
+
+        if (this.elements.balancesSettleBtn) this.elements.balancesSettleBtn.hidden = displayableBalances.length === 0;
 
         if (displayableBalances.length === 0) {
-            this.elements.balancesContainer.innerHTML = '<p class="empty-message">No balances yet</p>';
+            this.elements.balancesContainer.innerHTML =
+                this.expenses.length === 0
+                    ? `<div class="empty-state">
+                        <svg class="icon" aria-hidden="true"><use href="#i-scale"/></svg>
+                        <strong>No balances yet</strong>
+                        <span>Balances appear once expenses are added.</span>
+                    </div>`
+                    : this.allSettledHtml();
             return;
         }
 
-        this.elements.balancesContainer.innerHTML = displayableBalances
-            .map(([person, balance]) => {
-                const status = balance > 0 ? 'owed' : 'owes';
-                const cssClass = balance > 0 ? 'balance-positive' : 'balance-negative';
-                const openAttr = this.expandedBalances[person] ? ' open' : '';
-                return `
+        const maxAbs = Math.max(...displayableBalances.map(([, balance]) => Math.abs(balance)));
+
+        this.elements.balancesContainer.innerHTML =
+            displayableBalances
+                .map(([person, balance]) => {
+                    const status = balance > 0 ? 'is owed' : 'owes';
+                    const cssClass = balance > 0 ? 'balance-positive' : 'balance-negative';
+                    const openAttr = this.expandedBalances[person] ? ' open' : '';
+                    const width = maxAbs > 0 ? Math.max(4, Math.round((Math.abs(balance) / maxAbs) * 100)) : 0;
+                    return `
                     <details class="balance-item ${cssClass}" data-person="${this.escape(person)}"${openAttr}>
                         <summary>
-                            <span class="balance-person">${this.escape(person)}</span>
-                            <span class="balance-amount">${status} ${currencyFormatter.format(Math.abs(balance))}</span>
+                            ${this.avatarHtml(person)}
+                            <span class="balance-person">
+                                <span>${this.escape(person)}</span>
+                                <span class="balance-bar" aria-hidden="true"><span style="width:${width}%"></span></span>
+                            </span>
+                            <span class="balance-amount">
+                                <span class="balance-status">${status}</span>
+                                <span>${currencyFormatter.format(Math.abs(balance))}</span>
+                            </span>
+                            <svg class="icon icon-sm balance-chevron" aria-hidden="true"><use href="#i-chevron"/></svg>
                         </summary>
                         ${this.renderBalanceBreakdown(person)}
                     </details>
                 `;
-            })
-            .join('');
+                })
+                .join('') +
+            (settled.length > 0 ? `<p class="settled-list">Settled up: ${settled.map((person) => this.escape(person)).join(', ')}</p>` : '');
+    },
+
+    allSettledHtml() {
+        return `
+            <div class="all-settled">
+                <span class="check-circle"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg></span>
+                <strong>All settled up</strong>
+                <span>No settlements needed</span>
+            </div>`;
+    },
+
+    settlementItemHtml(settlement) {
+        return `
+            <div class="settlement-item">
+                <span class="settlement-parties" aria-hidden="true">${this.avatarHtml(settlement.from, 'sm')}<svg class="icon"><use href="#i-arrow"/></svg>${this.avatarHtml(settlement.to, 'sm')}</span>
+                <span class="settlement-text"><strong>${this.escape(settlement.from)}</strong> pays <strong>${this.escape(settlement.to)}</strong></span>
+                <span class="settlement-amount">${currencyFormatter.format(settlement.amount)}</span>
+            </div>
+        `;
     },
 
     renderSettlements() {
         const container = this.elements.settlementsContainer;
-        let settlements = [];
+        const shareBtn = this.elements.shareSettlementsBtn;
 
-        if (this.smartSettlement) {
-            settlements = this.calculateSettlements();
-        } else {
-            if (!this.collectorPerson) {
-                container.innerHTML = '<p class="empty-message">Please select a collector person</p>';
-                return;
-            }
-            settlements = this.calculateSimpleSettlements(this.collectorPerson);
-        }
-
-        if (settlements.length === 0) {
-            container.innerHTML = '<p class="empty-message">No settlements needed</p>';
+        if (!this.smartSettlement && !this.collectorPerson) {
+            container.innerHTML = '<p class="empty-message">Please select a collector person</p>';
+            if (shareBtn) shareBtn.hidden = true;
             return;
         }
 
-        container.innerHTML = settlements
-            .map(
-                (settlement) => `
-                    <div class="settlement-item">
-                        <strong>${this.escape(settlement.from)}</strong> pays
-                        <strong>${this.escape(settlement.to)}</strong>:
-                        <span class="settlement-amount">${currencyFormatter.format(settlement.amount)}</span>
-                    </div>
-                `
-            )
-            .join('');
+        const settlements = this.getSettlementsForDisplay();
+        if (shareBtn) shareBtn.hidden = settlements.length === 0;
+
+        if (settlements.length === 0) {
+            container.innerHTML =
+                this.expenses.length === 0
+                    ? `<div class="empty-state">
+                        <svg class="icon" aria-hidden="true"><use href="#i-swap"/></svg>
+                        <strong>Nothing to settle yet</strong>
+                        <span>No settlements needed until expenses are added.</span>
+                    </div>`
+                    : this.allSettledHtml();
+            return;
+        }
+
+        container.innerHTML = settlements.map((settlement) => this.settlementItemHtml(settlement)).join('');
     },
 
     escape(text) {
@@ -2645,22 +3364,50 @@ document.addEventListener('DOMContentLoaded', () => {
     app.initFirebaseAndAuth();
     app.syncSettlementControls();
 
-    document.querySelector('.navbar').addEventListener('click', (event) => {
+    const runSafely = (label, fn) => async (...args) => {
+        try {
+            await fn(...args);
+        } catch (error) {
+            console.error(`${label} failed:`, error);
+            toast(friendlyAuthError(error, `${label} failed.`), { type: 'error' });
+        }
+    };
+
+    // --- Navigation ---------------------------------------------------------
+    document.getElementById('appNav').addEventListener('click', (event) => {
         const button = event.target.closest('button[data-page]');
         if (!button) return;
         showPage(button.getAttribute('data-page'));
     });
 
-    document.querySelector('.home-buttons').addEventListener('click', (event) => {
-        const button = event.target.closest('button[data-target]');
+    document.getElementById('moreSheet').addEventListener('click', (event) => {
+        const button = event.target.closest('button[data-page]');
         if (!button) return;
-        showPage(button.getAttribute('data-target'));
+        showPage(button.getAttribute('data-page'));
     });
 
-    document.getElementById('hamburger').addEventListener('click', toggleMenu);
+    document.getElementById('moreBtn').addEventListener('click', toggleMenu);
+    document.getElementById('moreBackdrop').addEventListener('click', closeMenu);
 
+    // Any element with data-goto (or legacy data-target) navigates to that page.
+    document.addEventListener('click', (event) => {
+        const link = event.target.closest('[data-goto], .btn-home[data-target]');
+        if (!link) return;
+        showPage(link.getAttribute('data-goto') || link.getAttribute('data-target'));
+    });
+
+    window.addEventListener('popstate', (event) => {
+        if (app.invitePersonModalResolver) {
+            app.closeInvitePersonModal(null);
+        }
+        showPage(event.state?.page || getPageFromHash() || 'home', { push: false });
+    });
+
+    // --- Sessions -----------------------------------------------------------
     app.elements.sessionSelect.addEventListener('change', (event) => {
         app.setActiveSession(event.target.value);
+        const name = app.getActiveSession()?.name;
+        if (name) toast(`Switched to "${name}".`);
     });
 
     app.elements.createSessionBtn.addEventListener('click', async () => {
@@ -2668,11 +3415,13 @@ document.addEventListener('DOMContentLoaded', () => {
         app.elements.newSessionNameInput.value = '';
         try {
             await app.createSession(name);
+            toast(`Created "${String(name || '').trim() || app.getActiveSession()?.name || 'session'}".`, { type: 'success' });
+            showPage('home');
         } catch (error) {
             console.error('Failed to create session:', error);
-            alert('Failed to create session.');
+            app.pendingActiveSessionId = null;
+            toast('Failed to create session.', { type: 'error' });
         }
-        showPage('sessions');
     });
 
     app.elements.newSessionNameInput.addEventListener('keydown', (event) => {
@@ -2684,12 +3433,18 @@ document.addEventListener('DOMContentLoaded', () => {
 
     app.elements.renameSessionBtn.addEventListener('click', async () => {
         const name = app.elements.renameSessionNameInput.value;
+        if (!String(name || '').trim()) {
+            toast('Enter a new name for the session.', { type: 'error' });
+            app.elements.renameSessionNameInput.focus();
+            return;
+        }
         app.elements.renameSessionNameInput.value = '';
+        app.elements.renameSessionNameInput.blur();
         try {
             await app.renameActiveSession(name);
         } catch (error) {
             console.error('Failed to rename session:', error);
-            alert('Failed to rename session.');
+            toast('Failed to rename session.', { type: 'error' });
         }
     });
 
@@ -2706,16 +3461,16 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (error) {
             console.error('Failed to delete session:', error);
             const code = error?.code ? ` (${error.code})` : '';
-            const message = error?.message ? `\n${error.message}` : '';
-            alert(`Failed to delete session${code}.${message}`);
+            toast(`Failed to delete session${code}.`, { type: 'error' });
         }
-        showPage('sessions');
     });
 
-    app.elements.copyInviteBtn?.addEventListener('click', () => {
-        app.copyInviteLink();
-    });
+    app.elements.leaveSessionBtn?.addEventListener('click', runSafely('Leaving session', () => app.leaveActiveSession()));
 
+    app.elements.copyInviteBtn?.addEventListener('click', () => app.copyInviteLink());
+    app.elements.shareInviteBtn?.addEventListener('click', () => app.shareInviteLink());
+
+    // --- Invite modal -------------------------------------------------------
     app.elements.invitePersonForm?.addEventListener('submit', (event) => {
         event.preventDefault();
         app.submitInvitePersonModal();
@@ -2731,77 +3486,80 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
-    app.elements.loginBtn?.addEventListener('click', async () => {
-        try {
-            await app.loginWithEmail();
-        } catch (error) {
-            console.error('Login failed:', error);
-            alert(error?.message || 'Login failed');
-        }
+    // Selecting an existing person clears the "new name" field and vice versa.
+    app.elements.invitePersonExistingList?.addEventListener('change', () => {
+        if (app.elements.invitePersonNewNameInput) app.elements.invitePersonNewNameInput.value = '';
+    });
+    app.elements.invitePersonNewNameInput?.addEventListener('input', () => {
+        if (!app.elements.invitePersonNewNameInput.value) return;
+        app.elements.invitePersonExistingList?.querySelectorAll('input[type="radio"]').forEach((radio) => {
+            radio.checked = false;
+        });
     });
 
-    app.elements.signupBtn?.addEventListener('click', async () => {
-        try {
-            await app.signUpWithEmail();
-        } catch (error) {
-            console.error('Sign up failed:', error);
-            alert(error?.message || 'Sign up failed');
-        }
+    // --- Auth ---------------------------------------------------------------
+    app.elements.authSignedOutView?.addEventListener('submit', (event) => {
+        event.preventDefault();
     });
 
-    app.elements.googleLoginBtn?.addEventListener('click', async () => {
+    const withBusy = (button, fn) => async () => {
+        if (!button || button.disabled) return;
+        button.disabled = true;
         try {
-            await app.loginWithGoogle();
-        } catch (error) {
-            console.error('Google sign-in failed:', error);
-            if (error?.code === 'auth/popup-closed-by-user' || error?.code === 'auth/cancelled-popup-request') {
-                return;
+            await fn();
+        } finally {
+            button.disabled = false;
+        }
+    };
+
+    app.elements.loginBtn?.addEventListener(
+        'click',
+        withBusy(app.elements.loginBtn, runSafely('Login', () => app.loginWithEmail()))
+    );
+
+    app.elements.signupBtn?.addEventListener(
+        'click',
+        withBusy(app.elements.signupBtn, runSafely('Sign up', () => app.signUpWithEmail()))
+    );
+
+    app.elements.forgotPasswordBtn?.addEventListener('click', runSafely('Password reset', () => app.sendPasswordReset()));
+
+    app.elements.googleLoginBtn?.addEventListener(
+        'click',
+        withBusy(app.elements.googleLoginBtn, async () => {
+            try {
+                await app.loginWithGoogle();
+            } catch (error) {
+                console.error('Google sign-in failed:', error);
+                if (error?.code === 'auth/popup-closed-by-user' || error?.code === 'auth/cancelled-popup-request') {
+                    return;
+                }
+                toast(friendlyAuthError(error, 'Google sign-in failed'), { type: 'error' });
             }
-            if (error?.code === 'auth/unauthorized-domain') {
-                alert(
-                    'This domain is not authorized for Google sign-in. In Firebase Console > Authentication > Settings > Authorized domains, add this host.'
-                );
-                return;
-            }
-            if (error?.code === 'auth/api-key-not-valid') {
-                alert('Firebase API key is blocked for this domain. Update API key HTTP referrer restrictions in Google Cloud Console.');
-                return;
-            }
-            alert(error?.message || 'Google sign-in failed');
-        }
-    });
+        })
+    );
 
-    app.elements.uploadLocalSessionsBtn?.addEventListener('click', async () => {
-        try {
-            await app.uploadLocalSessionsToFirestore();
-        } catch (error) {
-            console.error('Upload local sessions failed:', error);
-            alert(error?.message || 'Upload failed');
-        }
-    });
+    app.elements.uploadLocalSessionsBtn?.addEventListener('click', runSafely('Upload', () => app.uploadLocalSessionsToFirestore()));
 
-    app.elements.logoutBtn?.addEventListener('click', async () => {
-        try {
-            await app.logout();
-        } catch (error) {
-            console.error('Logout failed:', error);
-            alert(error?.message || 'Logout failed');
-        }
-    });
+    app.elements.logoutBtn?.addEventListener('click', runSafely('Logout', () => app.logout()));
 
-    app.elements.authPasswordInput?.addEventListener('keydown', (event) => {
+    app.elements.authEmailInput?.addEventListener('keydown', (event) => {
         if (event.key === 'Enter') {
             event.preventDefault();
-            app.elements.loginBtn?.click();
+            app.elements.authPasswordInput?.focus();
         }
     });
 
     document.addEventListener('keydown', (event) => {
-        if (event.key === 'Escape' && app.invitePersonModalResolver) {
+        if (event.key !== 'Escape') return;
+        if (app.invitePersonModalResolver) {
             app.closeInvitePersonModal(null);
+            return;
         }
+        if (isMenuOpen()) closeMenu();
     });
 
+    // --- People -------------------------------------------------------------
     app.elements.peopleList.addEventListener('click', (event) => {
         const actionButton = event.target.closest('[data-action]');
         if (!actionButton) return;
@@ -2837,10 +3595,31 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         } catch (error) {
             console.error('Session member action failed:', error);
-            alert(error?.message || 'Member action failed.');
+            toast(error?.message || 'Member action failed.', { type: 'error' });
         }
     });
 
+    document.getElementById('addPersonBtn').addEventListener('click', () => {
+        const name = app.elements.personInput.value.trim();
+        if (!name) {
+            app.elements.personInput.focus();
+            return;
+        }
+
+        if (app.addPerson(name)) {
+            app.elements.personInput.value = '';
+        }
+        app.elements.personInput.focus();
+    });
+
+    app.elements.personInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            document.getElementById('addPersonBtn').click();
+        }
+    });
+
+    // --- Balances & expenses ------------------------------------------------
     app.elements.balancesContainer.addEventListener(
         'toggle',
         (event) => {
@@ -2858,61 +3637,49 @@ document.addEventListener('DOMContentLoaded', () => {
     );
 
     app.elements.expenseListContainer.addEventListener('click', (event) => {
-        const editBtn = event.target.closest('.btn-edit');
-        if (editBtn) {
-            app.editExpense(Number.parseInt(editBtn.getAttribute('data-idx'), 10));
+        const actionButton = event.target.closest('[data-action][data-expense-id]');
+        if (!actionButton) return;
+        const expenseId = actionButton.getAttribute('data-expense-id');
+        const action = actionButton.getAttribute('data-action');
+
+        if (action === 'edit-expense') {
+            app.editExpense(expenseId);
             return;
         }
-
-        const deleteBtn = event.target.closest('.btn-delete');
-        if (!deleteBtn) return;
-
-        const index = Number.parseInt(deleteBtn.getAttribute('data-idx'), 10);
-        const expense = app.expenses[index];
-        if (!expense) return;
-
-        const original = app.getExpenseOriginal(expense);
-        const originalLabel = normalizeCurrency(original.currency) === BASE_CURRENCY ? '' : ` (${formatMoney(original.amount, original.currency)})`;
-        if (confirm(`Delete expense: ${expense.payer} - ${formatMoney(expense.amount, BASE_CURRENCY)}${originalLabel}?`)) {
-            app.expenses.splice(index, 1);
-            app.render();
+        if (action === 'delete-expense') {
+            app.deleteExpense(expenseId);
         }
+    });
+
+    app.elements.expenseSearchInput?.addEventListener('input', (event) => {
+        app.expenseSearch = event.target.value || '';
+        app.renderExpenseList();
     });
 
     app.elements.cancelEditBtn.addEventListener('click', () => app.cancelEdit());
 
-    document.getElementById('addPersonBtn').addEventListener('click', () => {
-        const name = app.elements.personInput.value.trim();
-        if (!name) return;
-
-        app.addPerson(name);
-        app.elements.personInput.value = '';
-        app.elements.personInput.focus();
-    });
-
-    app.elements.personInput.addEventListener('keydown', (event) => {
-        if (event.key === 'Enter') {
-            event.preventDefault();
-            document.getElementById('addPersonBtn').click();
-        }
-    });
-
     document.getElementById('selectAllBtn').addEventListener('click', () => {
-        document.querySelectorAll('.beneficiary-checkbox').forEach((checkbox) => {
+        app.elements.beneficiariesContainer.querySelectorAll('.beneficiary-checkbox').forEach((checkbox) => {
             checkbox.checked = true;
         });
+        app.updateSplitPreview();
     });
 
     document.getElementById('deselectAllBtn').addEventListener('click', () => {
-        document.querySelectorAll('.beneficiary-checkbox').forEach((checkbox) => {
+        app.elements.beneficiariesContainer.querySelectorAll('.beneficiary-checkbox').forEach((checkbox) => {
             checkbox.checked = false;
         });
+        app.updateSplitPreview();
     });
 
-    const refreshExpenseFxUI = () => app.refreshExpenseFxUI();
+    const refreshExpenseFxUI = () => {
+        app.refreshExpenseFxUI();
+        app.updateSplitPreview();
+    };
     app.elements.expenseCurrencyInput.addEventListener('input', refreshExpenseFxUI);
     app.elements.payerSelect.addEventListener('change', refreshExpenseFxUI);
     app.elements.amountInput.addEventListener('input', refreshExpenseFxUI);
+    app.elements.beneficiariesContainer.addEventListener('change', () => app.updateSplitPreview());
     app.elements.fxMethodSelect.addEventListener('change', refreshExpenseFxUI);
     app.elements.fxRateInput.addEventListener('input', refreshExpenseFxUI);
     app.elements.fxAllocationsContainer.addEventListener('input', refreshExpenseFxUI);
@@ -2941,27 +3708,34 @@ document.addEventListener('DOMContentLoaded', () => {
         const currency = normalizeCurrency(app.elements.expenseCurrencyInput.value);
         const originalAmount = Number.parseFloat(app.elements.amountInput.value);
         const description = app.elements.descriptionInput.value;
-        const beneficiaries = Array.from(document.querySelectorAll('.beneficiary-checkbox:checked'), (checkbox) => checkbox.value);
+        const beneficiaries = Array.from(app.elements.beneficiariesContainer.querySelectorAll('.beneficiary-checkbox:checked'), (checkbox) => checkbox.value);
 
-        if (!payer) {
-            alert('Please select a payer');
+        if (app.people.length === 0) {
+            toast('Add people to this session first.', { type: 'error', action: { label: 'Add people', onClick: () => showPage('people') } });
             return;
         }
 
         if (!Number.isFinite(originalAmount) || originalAmount <= 0) {
-            alert('Please enter a valid amount');
+            toast('Enter an amount greater than zero.', { type: 'error' });
+            app.elements.amountInput.focus();
+            return;
+        }
+
+        if (!payer) {
+            toast('Choose who paid.', { type: 'error' });
+            app.elements.payerSelect.focus();
             return;
         }
 
         if (beneficiaries.length === 0) {
-            alert('Please select at least one beneficiary');
+            toast('Select at least one person to split with.', { type: 'error' });
             return;
         }
 
         let baseAmount = originalAmount;
         let fx = undefined;
 
-        const existingExpense = app.editingIndex !== null ? app.expenses[app.editingIndex] : null;
+        const existingExpense = app.editingExpenseId ? app.expenses.find((expense) => expense.id === app.editingExpenseId) || null : null;
         const expenseId = existingExpense?.id || generateId('exp');
         const createdAt = existingExpense?.createdAt || Date.now();
 
@@ -2971,7 +3745,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (method === 'manual') {
                 const rate = Number.parseFloat(app.elements.fxRateInput.value);
                 if (!Number.isFinite(rate) || rate <= 0) {
-                    alert('Please enter a valid exchange rate to LKR');
+                    toast('Please enter a valid exchange rate to LKR', { type: 'error' });
                     return;
                 }
                 baseAmount = roundMoney(originalAmount * rate);
@@ -2980,7 +3754,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const sources = app.readAllocationSourcesFromContainer(app.elements.fxAllocationsContainer);
                 const sumOriginal = sources.reduce((sum, source) => sum + Number(source.amount || 0), 0);
                 if (Math.abs(sumOriginal - originalAmount) >= EPSILON) {
-                    alert('Allocations must match the expense amount');
+                    toast('Allocations must match the expense amount', { type: 'error' });
                     return;
                 }
 
@@ -2990,7 +3764,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 for (const source of sources) {
                     const conversion = app.getConversionById(source.conversionId);
                     if (!conversion || conversion.person !== payer || normalizeCurrency(conversion.to.currency) !== currency) {
-                        alert('One or more allocations are invalid for this payer/currency');
+                        toast('One or more allocations are invalid for this payer/currency', { type: 'error' });
                         return;
                     }
                     requested[source.conversionId] = (requested[source.conversionId] || 0) + source.amount;
@@ -2999,20 +3773,20 @@ document.addEventListener('DOMContentLoaded', () => {
                 for (const [conversionId, requestedAmount] of Object.entries(requested)) {
                     const available = lotMap.get(conversionId);
                     if (!Number.isFinite(available) || requestedAmount > available + EPSILON) {
-                        alert('One or more allocations exceed remaining converted funds');
+                        toast('One or more allocations exceed remaining converted funds', { type: 'error' });
                         return;
                     }
                 }
 
                 const cost = app.computeSourcesLkrCost(sources);
                 if (cost === null) {
-                    alert('Failed to compute cost from allocations');
+                    toast('Failed to compute cost from allocations', { type: 'error' });
                     return;
                 }
                 baseAmount = roundMoney(cost);
                 fx = { method: 'allocations', sources };
             } else {
-                alert('Unsupported FX method');
+                toast('Unsupported FX method', { type: 'error' });
                 return;
             }
         } else {
@@ -3030,8 +3804,17 @@ document.addEventListener('DOMContentLoaded', () => {
             createdAt
         };
 
-        app.upsertExpense(payload);
+        const result = app.upsertExpense(payload);
         app.resetExpenseForm();
+        if (result === 'updated') {
+            toast('Expense updated.', { type: 'success' });
+            showPage('expenses');
+        } else if (result === 'added') {
+            toast(`Added "${payload.description}" · ${formatMoney(payload.amount, BASE_CURRENCY)}`, {
+                type: 'success',
+                action: { label: 'View', onClick: () => showPage('expenses') }
+            });
+        }
     });
 
     const refreshConversionFundingUI = () => app.refreshConversionFundingUI();
@@ -3071,17 +3854,17 @@ document.addEventListener('DOMContentLoaded', () => {
         const note = app.elements.conversionNoteInput.value?.trim() || '';
 
         if (!person) {
-            alert('Please select a person');
+            toast('Please select a person', { type: 'error' });
             return;
         }
 
         if (!Number.isFinite(fromAmount) || fromAmount <= 0 || !Number.isFinite(toAmount) || toAmount <= 0) {
-            alert('Please enter valid conversion amounts');
+            toast('Please enter valid conversion amounts', { type: 'error' });
             return;
         }
 
         if (fromCurrency === toCurrency) {
-            alert('From and to currencies must be different');
+            toast('From and to currencies must be different', { type: 'error' });
             return;
         }
 
@@ -3097,7 +3880,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (method === 'manual') {
                 const rate = Number.parseFloat(app.elements.conversionFromRateToLkrInput.value);
                 if (!Number.isFinite(rate) || rate <= 0) {
-                    alert('Please enter a valid LKR rate for the from-currency');
+                    toast('Please enter a valid LKR rate for the from-currency', { type: 'error' });
                     return;
                 }
                 lkrCost = roundMoney(fromAmount * rate);
@@ -3106,7 +3889,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const sources = app.readAllocationSourcesFromContainer(app.elements.conversionAllocationsContainer);
                 const sumFrom = sources.reduce((sum, source) => sum + Number(source.amount || 0), 0);
                 if (Math.abs(sumFrom - fromAmount) >= EPSILON) {
-                    alert('Allocations must match the from amount');
+                    toast('Allocations must match the from amount', { type: 'error' });
                     return;
                 }
 
@@ -3116,7 +3899,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 for (const source of sources) {
                     const conversion = app.getConversionById(source.conversionId);
                     if (!conversion || conversion.person !== person || normalizeCurrency(conversion.to.currency) !== fromCurrency) {
-                        alert('One or more allocations are invalid for this person/currency');
+                        toast('One or more allocations are invalid for this person/currency', { type: 'error' });
                         return;
                     }
                     requested[source.conversionId] = (requested[source.conversionId] || 0) + source.amount;
@@ -3125,20 +3908,20 @@ document.addEventListener('DOMContentLoaded', () => {
                 for (const [conversionId, requestedAmount] of Object.entries(requested)) {
                     const available = lotMap.get(conversionId);
                     if (!Number.isFinite(available) || requestedAmount > available + EPSILON) {
-                        alert('One or more allocations exceed remaining holdings');
+                        toast('One or more allocations exceed remaining holdings', { type: 'error' });
                         return;
                     }
                 }
 
                 const cost = app.computeSourcesLkrCost(sources);
                 if (cost === null) {
-                    alert('Failed to compute conversion cost from allocations');
+                    toast('Failed to compute conversion cost from allocations', { type: 'error' });
                     return;
                 }
                 lkrCost = roundMoney(cost);
                 funding = { method: 'allocations', sources };
             } else {
-                alert('Unsupported funding method');
+                toast('Unsupported funding method', { type: 'error' });
                 return;
             }
         }
@@ -3154,11 +3937,14 @@ document.addEventListener('DOMContentLoaded', () => {
             createdAt: Date.now()
         };
 
+        const keepPerson = person;
         app.conversions.push(conversion);
         app.elements.conversionForm.reset();
+        app.elements.conversionPersonSelect.value = keepPerson;
         app.conversionAllocationsContextKey = null;
         app.refreshConversionFundingUI();
         app.render();
+        toast('Conversion added.', { type: 'success' });
     });
 
     app.elements.conversionListContainer.addEventListener('click', (event) => {
@@ -3171,7 +3957,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const used = app.computeConversionUsage();
         if ((used[conversionId] || 0) > EPSILON) {
-            alert('This conversion is already used by an expense or another conversion and cannot be deleted.');
+            toast('This conversion is already used by an expense or another conversion and cannot be deleted.', { type: 'error' });
             return;
         }
 
@@ -3182,45 +3968,35 @@ document.addEventListener('DOMContentLoaded', () => {
         app.conversions = app.conversions.filter((c) => c.id !== conversionId);
         app.pruneMissingConversionReferences();
         app.render();
+        toast('Conversion deleted.');
     });
 
     app.elements.smartSettlementToggle.addEventListener('change', (event) => {
         app.smartSettlement = event.target.checked;
-        app.elements.collectorGroup.hidden = app.smartSettlement;
-        app.elements.modeIndicator.textContent = app.smartSettlement ? '(Optimized)' : '(Simple Collection)';
-
-        if (!app.smartSettlement && !app.collectorPerson && app.people.length > 0) {
-            app.collectorPerson = app.people[0];
-            app.elements.collectorSelect.value = app.collectorPerson;
-        }
-
+        app.syncSettlementControls();
         app.renderSettlements();
+        app.renderHomeStats();
         app.save();
     });
 
     app.elements.collectorSelect.addEventListener('change', (event) => {
         app.collectorPerson = event.target.value || null;
         app.renderSettlements();
+        app.renderHomeStats();
         app.save();
     });
+
+    app.elements.shareSettlementsBtn?.addEventListener('click', () => app.shareSettlements());
 
     document.getElementById('clearAllBtn').addEventListener('click', () => {
         app.clearAll();
     });
 
-    document.addEventListener('click', (event) => {
-        const nav = document.getElementById('navMenu');
-        const hamburger = document.getElementById('hamburger');
-
-        if (!nav.classList.contains('active')) return;
-        if (event.target.closest('#navMenu') || event.target.closest('#hamburger')) return;
-
-        nav.classList.remove('active');
-        hamburger.classList.remove('active');
-        hamburger.setAttribute('aria-expanded', 'false');
-    });
-
     app.render();
-    showPage('home');
+    const initialPage = getPageFromHash() || 'home';
+    currentPageId = null;
+    showPage(initialPage, { push: false });
+    try {
+        window.history.replaceState({ page: initialPage }, '', window.location.href);
+    } catch {}
 });
-
