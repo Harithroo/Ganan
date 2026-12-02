@@ -3,13 +3,14 @@
 ## Session and Collaboration
 - Multiple named sessions
 - Active session switching
-- Rename and delete session
-- Invite link generation and copy
+- Rename and delete session (host only); members can leave a session
+- Invite link generation, copy, and native share
 - Session member management
 
 ## Authentication and Storage
 - Local-first usage without account
-- Optional Firebase email/password and Google sign-in
+- Optional Firebase email/password and Google sign-in (with redirect fallback when popups are blocked)
+- Password reset email
 - Firestore sync when authenticated
 - Separate local vs remote active-session tracking
 
@@ -20,7 +21,9 @@
 - Automatic propagation to forms and calculations
 
 ## Expense Management
-- Add expense with payer, amount, description, beneficiaries
+- Add expense with payer, amount, description, beneficiaries (everyone selected by default)
+- Live per-person split preview
+- Search expenses (newest first)
 - Currency-aware input and display
 - FX-aware expense support
 - Edit and delete expenses
@@ -35,11 +38,15 @@
 - Balance calculation per person
 - Optimized settlement mode using greedy matching
 - Simple collector settlement mode
+- Share/copy a settle-up summary for group chats
 - Floating-point tolerance handling via epsilon
 
 ## UX and Platform
-- Multi-page single-document navigation
-- Responsive layout for desktop/mobile
+- Mobile-first layout: bottom tab bar + "More" sheet on phones, sidebar on desktop
+- Browser back button moves between pages (hash-based history)
+- Light and dark themes (follows the system setting)
+- Non-blocking toast notifications instead of alert() popups
+- Home dashboard with getting-started checklist, settle-up preview and recent expenses
 - Service worker caching and PWA manifest
 - Clear empty states and validation messaging
 

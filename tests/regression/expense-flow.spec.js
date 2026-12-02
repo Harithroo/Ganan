@@ -62,7 +62,7 @@ test('updates balances and settlements after deleting an expense', async ({ page
 
   page.on('dialog', (dialog) => dialog.accept());
   await openPage(page, 'expenses');
-  await page.locator('.btn-delete').first().click();
+  await page.locator('.expense-card', { hasText: 'Alice expense 300' }).locator('.btn-delete').click();
 
   await openPage(page, 'balances');
   await expect(page.locator('#balancesContainer')).toContainText(/Bob[\s\S]*owed[\s\S]*300\.00/);

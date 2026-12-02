@@ -4,7 +4,7 @@
 - `index.html`: UI structure and page sections
 - `app.js`: state, logic, rendering, auth/sync orchestration
 - `style.css`: visual system and responsive behavior
-- `sw.js`: cache-first/refresh support for offline usage
+- `sw.js`: network-first caching with offline fallback
 - `manifest.json`: install metadata for PWA
 - `tests/regression/*`: regression tests
 - `.github/workflows/*`: CI automation
@@ -37,7 +37,9 @@ A centralized `render()` fan-outs to page-specific renderers:
 ## Storage Strategy
 - LocalStorage for local-mode session payloads and preferences
 - Firestore for authenticated session sync
-- Remote-save queueing to avoid noisy writes
+- Remote-save queueing to avoid noisy writes; pending saves are flushed before switching sessions or logging out
+- Remote snapshots never overwrite unsaved local edits, and keep in-progress form input when a collaborator changes the session
+- Newly created/joined/uploaded sessions are activated once the listener delivers them (`switchToSessionWhenAvailable`)
 
 ## Testing Strategy
 - Playwright end-to-end regression on key user flows

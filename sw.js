@@ -4,7 +4,7 @@
 // up updates immediately when online, but still works offline via Cache Storage.
 
 const CACHE_PREFIX = 'ganan-cache-';
-const CACHE_NAME = `${CACHE_PREFIX}v3`;
+const CACHE_NAME = `${CACHE_PREFIX}v4`;
 const scope = self.registration?.scope || self.location.origin + '/';
 const urlForScope = (path) => new URL(path, scope).toString();
 
@@ -13,7 +13,10 @@ const ASSETS_TO_CACHE = [
   urlForScope('index.html'),
   urlForScope('app.js'),
   urlForScope('style.css'),
-  urlForScope('manifest.json')
+  urlForScope('firebase-config.js'),
+  urlForScope('manifest.json'),
+  urlForScope('icons/icon-192.png'),
+  urlForScope('icons/icon-512.png')
 ];
 
 self.addEventListener('install', (event) => {
