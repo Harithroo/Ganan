@@ -4,7 +4,7 @@
 // up updates immediately when online, but still works offline via Cache Storage.
 
 const CACHE_PREFIX = 'ganan-cache-';
-const CACHE_NAME = `${CACHE_PREFIX}v4`;
+const CACHE_NAME = `${CACHE_PREFIX}v5`;
 const scope = self.registration?.scope || self.location.origin + '/';
 const urlForScope = (path) => new URL(path, scope).toString();
 
