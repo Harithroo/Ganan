@@ -427,6 +427,9 @@ const app = {
             copyInviteBtn: document.getElementById('copyInviteBtn'),
             storageModeBadge: document.getElementById('storageModeBadge'),
             invitePersonModal: document.getElementById('invitePersonModal'),
+            invitePersonModalTitle: document.getElementById('invitePersonModalTitle'),
+            invitePersonModalHint: document.getElementById('invitePersonModalHint'),
+            invitePersonConfirmBtn: document.getElementById('invitePersonConfirmBtn'),
             invitePersonForm: document.getElementById('invitePersonForm'),
             invitePersonExistingList: document.getElementById('invitePersonExistingList'),
             invitePersonNewNameInput: document.getElementById('invitePersonNewNameInput'),
@@ -1534,12 +1537,14 @@ const app = {
             await ref.set(
                 {
                     memberIds: firebase.firestore.FieldValue.arrayUnion(this.currentUser.uid),
-                    memberProfiles,
-                    updatedAt: Date.now(),
-                    data: {
-                        ...sessionData,
-                        people: sessionPeople
-                    }
+                    ...this.sanitizeForFirestore({
+                        memberProfiles,
+                        updatedAt: Date.now(),
+                        data: {
+                            ...sessionData,
+                            people: sessionPeople
+                        }
+                    })
                 },
                 { merge: true }
             );
@@ -1617,22 +1622,58 @@ const app = {
             return;
         }
 
+        const currentProfiles = session.memberProfiles && typeof session.memberProfiles === 'object' ? session.memberProfiles : {};
+        const updatedProfiles = { ...currentProfiles };
+        const linkedName = String(currentProfiles[memberUid] || '').trim();
+        const isLinked = Boolean(linkedName) && this.people.includes(linkedName);
+        const linkedToOthers = new Set(
+            Object.entries(currentProfiles)
+                .filter(([otherUid, name]) => otherUid !== memberUid && name)
+                .map(([, name]) => String(name).trim())
+        );
         const previousName = this.getSessionMemberDisplayName(memberUid, session);
+
+        // A member who isn't linked to anyone in the People list (e.g. the host of a
+        // session they created) should pick which person they are, not spawn a new one.
+        if (!isLinked) {
+            const candidates = this.people.filter((person) => !linkedToOthers.has(person));
+            if (candidates.length > 0) {
+                const choice = await this.promptForPersonLink(candidates, previousName, {
+                    title: isSelf ? 'Which person are you?' : `Which person is ${previousName}?`,
+                    hint: 'Link this member to someone already in the session, or enter a new name.',
+                    confirmLabel: 'Save',
+                    fallbackQuestion: isSelf ? 'Which person are you?' : `Which person is ${previousName}?`
+                });
+                if (!choice) return;
+                if (linkedToOthers.has(choice)) {
+                    toast(`"${choice}" is already linked to another member.`, { type: 'error' });
+                    return;
+                }
+                if (!this.people.includes(choice)) {
+                    this.people.push(choice);
+                }
+                updatedProfiles[memberUid] = choice;
+                await this.saveMemberProfiles(session, updatedProfiles);
+                toast(`Linked to "${choice}".`);
+                return;
+            }
+        }
+
         const response = prompt('Enter the new member name:', previousName);
         const nextName = String(response || '').trim();
         if (!nextName || nextName === previousName) return;
+
+        if (linkedToOthers.has(nextName)) {
+            toast(`"${nextName}" is already linked to another member.`, { type: 'error' });
+            return;
+        }
 
         const shouldMerge = this.people.includes(nextName);
         if (shouldMerge && !confirm(`"${nextName}" already exists. Merge "${previousName}" into "${nextName}"? This cannot be undone.`)) {
             return;
         }
 
-        const updatedProfiles = {
-            ...(session.memberProfiles && typeof session.memberProfiles === 'object' ? session.memberProfiles : {})
-        };
-        updatedProfiles[memberUid] = nextName;
-
-        if (this.people.includes(previousName) && previousName !== nextName) {
+        if (this.people.includes(previousName)) {
             const renamed = this.renamePersonReferences(previousName, nextName, { allowMerge: shouldMerge });
             if (!renamed) {
                 toast('Could not rename this member.', { type: 'error' });
@@ -1642,25 +1683,31 @@ const app = {
             this.people.push(nextName);
         }
 
+        updatedProfiles[memberUid] = nextName;
+        await this.saveMemberProfiles(session, updatedProfiles);
+        toast(`Renamed member to "${nextName}".`);
+    },
+
+    /** Persist member→person links along with the (possibly renamed) session data. */
+    async saveMemberProfiles(session, updatedProfiles) {
         session.memberProfiles = updatedProfiles;
-        const payloadData = this.getActiveSessionDataPayload();
+        const payloadData = this.sanitizeForFirestore(this.getActiveSessionDataPayload());
 
         await this.db
             .collection(FIRESTORE_COLLECTIONS.sessions)
             .doc(session.id)
             .set(
-                {
+                this.sanitizeForFirestore({
                     memberProfiles: updatedProfiles,
                     updatedAt: Date.now(),
                     data: payloadData
-                },
+                }),
                 { merge: true }
             );
 
         await this.syncSessionScopedCollections(session.id, payloadData, updatedProfiles);
         this.latestSessionPayloadSignature = this.getActiveSessionSignature();
         this.render();
-        toast(`Renamed member to "${nextName}".`);
     },
 
     async removeSessionMember(uid) {
@@ -1707,7 +1754,16 @@ const app = {
         toast(`Removed "${memberName}" from the session.`);
     },
 
-    async promptForPersonLink(existingPeople, suggestedName = '') {
+    async promptForPersonLink(
+        existingPeople,
+        suggestedName = '',
+        {
+            title = 'Join session as',
+            hint = 'Pick yourself from the list, or enter a new name.',
+            confirmLabel = 'Join Session',
+            fallbackQuestion = 'Join as which person?'
+        } = {}
+    ) {
         const cleanPeople = Array.isArray(existingPeople) ? existingPeople.filter(Boolean) : [];
         if (cleanPeople.length === 0) return null;
 
@@ -1718,7 +1774,7 @@ const app = {
 
         if (!modal || !form || !existingList || !newNameInput) {
             const list = cleanPeople.map((name, index) => `${index + 1}. ${name}`).join('\n');
-            const response = prompt(`Join as which person?\n${list}\n\nType a number from the list, or type a new name to create another person:`, '');
+            const response = prompt(`${fallbackQuestion}\n${list}\n\nType a number from the list, or type a new name to create another person:`, '');
             const trimmedFallback = String(response || '').trim();
             if (!trimmedFallback) return null;
 
@@ -1745,6 +1801,10 @@ const app = {
                 `
             )
             .join('');
+
+        if (this.elements.invitePersonModalTitle) this.elements.invitePersonModalTitle.textContent = title;
+        if (this.elements.invitePersonModalHint) this.elements.invitePersonModalHint.textContent = hint;
+        if (this.elements.invitePersonConfirmBtn) this.elements.invitePersonConfirmBtn.textContent = confirmLabel;
 
         newNameInput.value = '';
         const cleanSuggested = String(suggestedName || '').trim();
