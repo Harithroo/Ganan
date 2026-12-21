@@ -779,6 +779,82 @@ button:disabled {
     font-size: 0.9rem;
 }
 
+/* --- View-only share links ---------------------------------------------- */
+.view-banner {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 14px;
+    margin-bottom: 14px;
+    border-radius: var(--radius-md);
+    background: var(--primary-soft);
+    border: 1px solid color-mix(in srgb, var(--primary) 22%, transparent);
+}
+
+.view-banner > .icon {
+    color: var(--primary);
+    flex: none;
+}
+
+.view-banner-text {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-width: 0;
+    font-size: 0.85rem;
+    color: var(--text-2);
+}
+
+.view-banner-text strong {
+    color: var(--text);
+    font-size: 0.9rem;
+}
+
+.view-banner.is-problem {
+    background: var(--warning-soft);
+    border-color: color-mix(in srgb, var(--warning-text) 22%, transparent);
+}
+
+.view-banner.is-problem > .icon {
+    color: var(--warning-text);
+}
+
+.view-share {
+    margin-top: 18px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+}
+
+.view-share-title {
+    font-size: 0.95rem;
+    font-weight: 800;
+}
+
+.view-share .hint {
+    margin: 4px 0 12px;
+}
+
+.view-share-revoke {
+    margin-top: 8px;
+    color: var(--danger);
+}
+
+body.view-only [data-edit-only] {
+    display: none !important;
+}
+
+body.view-only .tabbar {
+    grid-template-columns: repeat(4, 1fr);
+}
+
+body.view-only .session-chip {
+    cursor: default;
+}
+
+body.view-only .session-chip-caret {
+    display: none;
+}
+
 .steps {
     list-style: none;
     display: flex;

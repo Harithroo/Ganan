@@ -44,6 +44,7 @@
             <symbol id="i-logout" viewBox="0 0 24 24"><path d="M14 4h5v16h-5M10 8l-4 4 4 4M6 12h11"/></symbol>
             <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></symbol>
             <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.4" fill="currentColor" stroke="none"/></symbol>
+            <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></symbol>
             <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7"/></symbol>
         </defs>
     </svg>
@@ -61,7 +62,7 @@
         <div class="session-menu" id="sessionMenu" role="menu" aria-label="Switch session" hidden></div>
         <div class="topbar-right">
             <span id="storageModeBadge" class="mode-badge mode-badge-local" aria-live="polite">Local</span>
-            <button class="avatar-btn" id="accountBtn" data-goto="account" type="button" aria-label="Account">
+            <button class="avatar-btn" id="accountBtn" data-goto="account" type="button" aria-label="Account" data-edit-only>
                 <span id="accountAvatar" class="avatar avatar-sm avatar-ghost" aria-hidden="true">
                     <svg class="icon icon-sm"><use href="#i-user"/></svg>
                 </span>
@@ -78,7 +79,7 @@
                 <button class="nav-btn" data-page="expenses" type="button">
                     <svg class="icon" aria-hidden="true"><use href="#i-receipt"/></svg><span>Expenses</span>
                 </button>
-                <button class="nav-btn nav-add" data-page="add-expense" type="button" aria-label="Add expense">
+                <button class="nav-btn nav-add" data-page="add-expense" type="button" aria-label="Add expense" data-edit-only>
                     <span class="nav-add-circle"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></span><span>Add</span>
                 </button>
                 <button class="nav-btn" data-page="balances" type="button">
@@ -101,10 +102,10 @@
                 <button class="nav-btn" data-page="conversions" type="button">
                     <svg class="icon" aria-hidden="true"><use href="#i-coins"/></svg><span>Conversions</span>
                 </button>
-                <button class="nav-btn" data-page="sessions" type="button">
+                <button class="nav-btn" data-page="sessions" type="button" data-edit-only>
                     <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span>Sessions</span>
                 </button>
-                <button class="nav-btn" data-page="account" type="button">
+                <button class="nav-btn" data-page="account" type="button" data-edit-only>
                     <svg class="icon" aria-hidden="true"><use href="#i-user"/></svg><span>Account</span>
                 </button>
             </div>
@@ -134,7 +135,15 @@
                     </div>
                 </div>
 
-                <div class="sync-banner" id="syncBanner" hidden>
+                <div class="view-banner" id="viewBanner" role="status" hidden>
+                    <svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg>
+                    <div class="view-banner-text">
+                        <strong id="viewBannerTitle">Loading shared session…</strong>
+                        <span id="viewBannerText">You're viewing a shared session. Only its members can make changes.</span>
+                    </div>
+                </div>
+
+                <div class="sync-banner" id="syncBanner" hidden data-edit-only>
                     <svg class="icon" aria-hidden="true"><use href="#i-cloud"/></svg>
                     <div class="sync-banner-text">
                         <strong>Saved on this device only</strong>
@@ -143,7 +152,7 @@
                     <button class="btn btn-sm btn-primary" data-goto="account" type="button">Sign in</button>
                 </div>
 
-                <div class="card" id="onboardingCard" hidden>
+                <div class="card" id="onboardingCard" hidden data-edit-only>
                     <h2 class="card-title">Get started</h2>
                     <ol class="steps">
                         <li class="step" id="stepPeople">
@@ -243,7 +252,7 @@
                     <h2 id="peopleTitle">People</h2>
                     <span class="count-pill" id="peopleCount">0</span>
                 </div>
-                <div class="add-row">
+                <div class="add-row" data-edit-only>
                     <input type="text" id="personInput" placeholder="Add a name" autocomplete="off" autocapitalize="words" enterkeyhint="done" aria-label="Person name" maxlength="60">
                     <button id="addPersonBtn" class="btn btn-primary" type="button">
                         <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span>Add</span>
@@ -281,6 +290,26 @@
                     <button id="shareInviteBtn" class="btn btn-primary btn-block" type="button" hidden>
                         <svg class="icon" aria-hidden="true"><use href="#i-share"/></svg> Share invite
                     </button>
+
+                    <div class="view-share" id="viewShareSection">
+                        <h4 class="view-share-title">View-only link</h4>
+                        <p class="hint" id="viewShareHint">Anyone with this link can see the session (expenses, balances, settlements, and people) without an account. They can't change anything.</p>
+                        <button id="createViewShareBtn" class="btn btn-secondary btn-block" type="button">
+                            <svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg> Create view-only link
+                        </button>
+                        <div id="viewShareLinkGroup" hidden>
+                            <div class="input-with-action">
+                                <input type="text" id="viewShareLinkInput" readonly aria-label="View-only link">
+                                <button id="copyViewShareBtn" class="btn btn-secondary" type="button">
+                                    <svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span>Copy</span>
+                                </button>
+                            </div>
+                            <button id="shareViewShareBtn" class="btn btn-secondary btn-block" type="button" hidden>
+                                <svg class="icon" aria-hidden="true"><use href="#i-share"/></svg> Share view-only link
+                            </button>
+                            <button id="revokeViewShareBtn" class="btn btn-ghost btn-block view-share-revoke" type="button">Turn off view-only link</button>
+                        </div>
+                    </div>
                 </div>
 
                 <div class="card" id="memberManagementGroup" hidden>
@@ -407,9 +436,9 @@
                 <div class="page-head">
                     <h2 id="conversionsTitle">Conversions</h2>
                 </div>
-                <p class="hint page-hint">Record currency you exchanged so foreign expenses use your real rate.</p>
+                <p class="hint page-hint" data-edit-only>Record currency you exchanged so foreign expenses use your real rate.</p>
 
-                <form id="conversionForm" class="card form-card" novalidate>
+                <form id="conversionForm" class="card form-card" novalidate data-edit-only>
                     <div class="form-group">
                         <label for="conversionPersonSelect">Person</label>
                         <select id="conversionPersonSelect" required>
@@ -490,7 +519,7 @@
             <section id="expenses" class="page" aria-labelledby="expensesTitle">
                 <div class="page-head">
                     <h2 id="expensesTitle">Expenses</h2>
-                    <button class="btn btn-sm btn-primary" data-goto="add-expense" type="button">
+                    <button class="btn btn-sm btn-primary" data-goto="add-expense" type="button" data-edit-only>
                         <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span>Add</span>
                     </button>
                 </div>

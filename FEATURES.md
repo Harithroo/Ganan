@@ -5,6 +5,7 @@
 - Active session switching
 - Rename and delete session (host only); members can leave a session
 - Invite link generation, copy, and native share
+- View-only links: members create (and can turn off) a link that shows the session read-only to anyone, no account needed
 - Session member management
 
 ## Authentication and Storage

@@ -53,8 +53,17 @@ const FIRESTORE_COLLECTIONS = {
     users: 'users',
     sessions: 'sessions',
     people: 'people',
-    expenses: 'expenses'
+    expenses: 'expenses',
+    // Public, read-only copies of sessions for view-only links (shares/{token}), and the
+    // private record of which session each token belongs to (shareKeys/{token}).
+    shares: 'shares',
+    shareKeys: 'shareKeys'
 };
+
+// The id the viewer gives to the one session it shows.
+const VIEW_SESSION_ID = 'view';
+// Pages a view-only visitor can't use.
+const VIEW_ONLY_BLOCKED_PAGES = new Set(['add-expense', 'account', 'sessions']);
 
 const EPSILON = 0.01;
 const BASE_CURRENCY = 'LKR';
@@ -117,6 +126,30 @@ function roundMoney(value) {
     return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
 }
 
+/** An unguessable token for a view-only link (about 128 bits, URL-safe). */
+function generateShareToken() {
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+        const bytes = new Uint8Array(16);
+        crypto.getRandomValues(bytes);
+        return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+    }
+    return generateId('').replace(/[^A-Za-z0-9]/g, '');
+}
+
+/** A short fingerprint of a string (not for security; only to tell versions apart). */
+function hashString(text) {
+    let h1 = 0xdeadbeef;
+    let h2 = 0x41c6ce57;
+    for (let i = 0; i < text.length; i += 1) {
+        const code = text.charCodeAt(i);
+        h1 = Math.imul(h1 ^ code, 2654435761);
+        h2 = Math.imul(h2 ^ code, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
+}
+
 function generateId(prefix) {
     const safePrefix = prefix ? `${prefix}_` : '';
     if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -130,7 +163,8 @@ const MORE_PAGES = new Set(['settlements', 'people', 'conversions', 'sessions', 
 let currentPageId = 'home';
 
 function showPage(pageId, { push = true } = {}) {
-    const target = PAGE_IDS.includes(pageId) ? pageId : 'home';
+    let target = PAGE_IDS.includes(pageId) ? pageId : 'home';
+    if (typeof app !== 'undefined' && app.viewOnly && VIEW_ONLY_BLOCKED_PAGES.has(target)) target = 'home';
     const changed = target !== currentPageId;
     currentPageId = target;
 
@@ -345,6 +379,19 @@ const app = {
     lastRemoteCacheSerialized: '',
     expenseDrag: null,
     expenseListRenderPending: false,
+    // View-only link visitor (opened ?view=<token>): shows that link's read-only copy and
+    // never writes anything.
+    viewOnly: false,
+    viewShareToken: null,
+    viewShareStatus: 'loading', // loading | ready | missing | error
+    viewShareUnsubscribe: null,
+    viewShareRetryTimer: null,
+    viewShareRetryCount: 0,
+    // Members: keeping view-only copies up to date.
+    viewSharePublishTimer: null,
+    viewSharePublishChain: Promise.resolve(),
+    viewSharePublished: new Map(),
+    viewShareBusy: false,
     expenseSearch: '',
     sessions: [],
     activeSessionId: null,
@@ -475,11 +522,23 @@ const app = {
             balancesSettleBtn: document.getElementById('balancesSettleBtn'),
             shareSettlementsBtn: document.getElementById('shareSettlementsBtn'),
             shareInviteBtn: document.getElementById('shareInviteBtn'),
-            leaveSessionBtn: document.getElementById('leaveSessionBtn')
+            leaveSessionBtn: document.getElementById('leaveSessionBtn'),
+            viewBanner: document.getElementById('viewBanner'),
+            viewBannerTitle: document.getElementById('viewBannerTitle'),
+            viewBannerText: document.getElementById('viewBannerText'),
+            viewShareSection: document.getElementById('viewShareSection'),
+            viewShareHint: document.getElementById('viewShareHint'),
+            createViewShareBtn: document.getElementById('createViewShareBtn'),
+            viewShareLinkGroup: document.getElementById('viewShareLinkGroup'),
+            viewShareLinkInput: document.getElementById('viewShareLinkInput'),
+            copyViewShareBtn: document.getElementById('copyViewShareBtn'),
+            shareViewShareBtn: document.getElementById('shareViewShareBtn'),
+            revokeViewShareBtn: document.getElementById('revokeViewShareBtn')
         };
     },
 
     addPerson(name) {
+        if (this.guardViewOnly()) return false;
         const normalized = String(name || '').trim();
         if (!normalized) return false;
         const duplicate = this.people.find((person) => person.localeCompare(normalized, undefined, { sensitivity: 'accent' }) === 0);
@@ -499,6 +558,7 @@ const app = {
     },
 
     removePerson(name) {
+        if (this.guardViewOnly()) return false;
         const paidCount = this.expenses.filter((expense) => expense.payer === name).length;
         const sharedCount = this.expenses.filter((expense) => expense.payer !== name && expense.for.includes(name)).length;
         const conversionCount = this.conversions.filter((conversion) => conversion.person === name).length;
@@ -563,6 +623,7 @@ const app = {
     },
 
     renamePerson(name) {
+        if (this.guardViewOnly()) return false;
         const current = String(name || '').trim();
         if (!current || !this.people.includes(current)) return;
 
@@ -593,6 +654,7 @@ const app = {
     },
 
     upsertExpense(payload) {
+        if (this.guardViewOnly()) return false;
         if (!payload?.payer || payload.amount <= 0 || payload.for.length === 0) return false;
 
         const existingIndex = this.editingExpenseId ? this.expenses.findIndex((expense) => expense.id === this.editingExpenseId) : -1;
@@ -608,6 +670,7 @@ const app = {
     },
 
     deleteExpense(expenseId) {
+        if (this.guardViewOnly()) return false;
         const index = this.expenses.findIndex((expense) => expense.id === expenseId);
         if (index === -1) return;
         const expense = this.expenses[index];
@@ -814,6 +877,8 @@ const app = {
     },
 
     save() {
+        // A view-only link never writes anything, anywhere.
+        if (this.viewOnly) return;
         if (this.loadingFromRemote) return;
 
         if (this.sessionsOwnerUid) {
@@ -989,7 +1054,307 @@ const app = {
         return true;
     },
 
+    // --- View-only links: visitor side -------------------------------------------------
+
+    /** The token of a view-only link in the URL (?view=<token>), or ''. */
+    getViewShareTokenFromUrl() {
+        try {
+            const token = new URL(window.location.href).searchParams.get('view') || '';
+            return /^[A-Za-z0-9_-]{16,128}$/.test(token) ? token : '';
+        } catch {
+            return '';
+        }
+    },
+
+    /**
+     * Opened through a view-only link: show only that link's read-only copy of the session.
+     * Nothing from this device (local or signed-in sessions) is loaded, and nothing is saved.
+     */
+    enterViewOnlyMode(token) {
+        this.viewOnly = true;
+        this.viewShareToken = token;
+        this.viewShareStatus = 'loading';
+        this.sessionsOwnerUid = null;
+        this.remoteReady = false;
+        document.body.classList.add('view-only');
+        const chip = this.elements.sessionChip;
+        if (chip) {
+            chip.removeAttribute('aria-haspopup');
+            chip.removeAttribute('aria-expanded');
+            chip.removeAttribute('aria-controls');
+        }
+        this.showViewSession(null);
+    },
+
+    /** Load the shared copy (or nothing, while loading or when the link is gone) for display. */
+    showViewSession(share) {
+        const name = String(share?.name || '').trim() || 'Shared session';
+        this.sessions = [
+            {
+                id: VIEW_SESSION_ID,
+                name,
+                updatedAt: Number(share?.updatedAt) || 0,
+                data: share?.data && typeof share.data === 'object' ? share.data : {}
+            }
+        ];
+        this.activeSessionId = VIEW_SESSION_ID;
+        this.expandedBalances = this.expandedBalances || {};
+        this.loadActiveSessionData();
+        try {
+            document.title = share ? `${name} · Ganan` : 'Ganan';
+        } catch {}
+    },
+
+    startViewShareSync() {
+        if (!this.db || !this.viewShareToken) return;
+        if (this.viewShareUnsubscribe) {
+            this.viewShareUnsubscribe();
+            this.viewShareUnsubscribe = null;
+        }
+        const unsubscribe = this.db
+            .collection(FIRESTORE_COLLECTIONS.shares)
+            .doc(this.viewShareToken)
+            .onSnapshot(
+                (snapshot) => {
+                    this.viewShareRetryCount = 0;
+                    if (!snapshot.exists) {
+                        // Not in the offline cache yet only means it hasn't been downloaded.
+                        if (snapshot.metadata?.fromCache) return;
+                        this.viewShareStatus = 'missing';
+                        this.showViewSession(null);
+                        this.render();
+                        return;
+                    }
+                    this.viewShareStatus = 'ready';
+                    this.showViewSession(snapshot.data() || {});
+                    this.render();
+                },
+                (error) => {
+                    console.error('Failed to load the shared session:', error);
+                    if (this.viewShareUnsubscribe === unsubscribe) this.viewShareUnsubscribe = null;
+                    if (this.viewShareStatus !== 'ready') {
+                        this.viewShareStatus = 'error';
+                        this.renderViewBanner();
+                    }
+                    const delay = Math.min(60000, 2000 * 2 ** this.viewShareRetryCount);
+                    this.viewShareRetryCount += 1;
+                    if (this.viewShareRetryTimer) clearTimeout(this.viewShareRetryTimer);
+                    this.viewShareRetryTimer = setTimeout(() => {
+                        this.viewShareRetryTimer = null;
+                        if (!this.viewShareUnsubscribe) this.startViewShareSync();
+                    }, delay);
+                }
+            );
+        this.viewShareUnsubscribe = unsubscribe;
+    },
+
+    renderViewBanner() {
+        const { viewBanner, viewBannerTitle, viewBannerText } = this.elements;
+        if (!viewBanner) return;
+        viewBanner.hidden = !this.viewOnly;
+        if (!this.viewOnly) return;
+
+        const name = this.getActiveSession()?.name || 'Shared session';
+        let title = `Viewing "${name}"`;
+        let text = "This is a view-only link. You can see everything, but only the session's members can make changes.";
+        if (this.viewShareStatus === 'loading') {
+            title = 'Loading shared session…';
+            text = 'Getting the latest expenses and balances.';
+        } else if (this.viewShareStatus === 'missing') {
+            title = 'This link is no longer active';
+            text = 'The session was deleted or its members turned off view-only access. Ask them for a new link.';
+        } else if (this.viewShareStatus === 'error') {
+            title = "Couldn't load the shared session";
+            text = this.viewShareRetryTimer ? 'Check your connection. Trying again…' : 'Check your connection and reload the page.';
+        }
+        viewBanner.classList.toggle('is-problem', this.viewShareStatus === 'missing' || this.viewShareStatus === 'error');
+        if (viewBannerTitle) viewBannerTitle.textContent = title;
+        if (viewBannerText) viewBannerText.textContent = text;
+    },
+
+    /** Stop a change in view-only mode. Returns true (after telling the visitor) when blocked. */
+    guardViewOnly() {
+        if (!this.viewOnly) return false;
+        toast('This is a view-only link. Only session members can make changes.');
+        return true;
+    },
+
+    // --- View-only links: member side ---------------------------------------------------
+
+    canManageViewShare() {
+        return (
+            !this.viewOnly &&
+            !!this.db &&
+            !!this.currentUser?.uid &&
+            this.remoteReady &&
+            this.sessionsOwnerUid === this.currentUser.uid &&
+            !!this.getActiveSession()
+        );
+    },
+
+    getViewShareLink(token) {
+        if (!token) return '';
+        const url = new URL(window.location.href);
+        url.search = '';
+        url.hash = '';
+        url.searchParams.set('view', token);
+        return url.toString();
+    },
+
+    /** The read-only copy published for a view-only link: only what the session shows, never ids of members or the session. */
+    buildViewSharePayload(session) {
+        const name = String(session?.name || 'Session');
+        const data = this.sanitizeForFirestore(this.getActiveSessionDataPayload());
+        const signature = hashString(stableStringify({ name, data }));
+        return { name, data, signature, updatedAt: Date.now() };
+    },
+
+    async createViewShare() {
+        if (this.viewShareBusy) return;
+        if (!this.canManageViewShare()) {
+            toast('Sign in and wait for your sessions to sync to create a view-only link.');
+            return;
+        }
+        const session = this.getActiveSession();
+        if (session.viewShareId) return;
+
+        this.viewShareBusy = true;
+        this.renderSessions();
+        const token = generateShareToken();
+        try {
+            // Publish what's saved, so the copy matches the session.
+            await this.flushPendingRemoteSave();
+            const payload = this.buildViewSharePayload(session);
+            const batch = this.db.batch();
+            batch.set(this.db.collection(FIRESTORE_COLLECTIONS.shareKeys).doc(token), { sessionId: session.id });
+            batch.set(this.db.collection(FIRESTORE_COLLECTIONS.shares).doc(token), payload);
+            batch.set(this.db.collection(FIRESTORE_COLLECTIONS.sessions).doc(session.id), { viewShareId: token }, { merge: true });
+            const commit = batch.commit();
+            session.viewShareId = token;
+            this.viewSharePublished.set(token, payload.signature);
+            this.renderSessions();
+            await commit;
+            toast('View-only link created. Anyone with it can see this session but not change it.', { type: 'success' });
+        } catch (error) {
+            console.error('Failed to create view-only link:', error);
+            if (session.viewShareId === token) session.viewShareId = null;
+            this.viewSharePublished.delete(token);
+            toast(
+                error?.code === 'permission-denied'
+                    ? 'Could not create a view-only link: the Firestore security rules need updating (see README).'
+                    : 'Could not create a view-only link. Check your connection and try again.',
+                { type: 'error' }
+            );
+        } finally {
+            this.viewShareBusy = false;
+            this.renderSessions();
+        }
+    },
+
+    async revokeViewShare() {
+        if (this.viewShareBusy) return;
+        if (!this.canManageViewShare()) return;
+        const session = this.getActiveSession();
+        const token = session.viewShareId;
+        if (!token) return;
+        if (!confirm('Turn off the view-only link? Anyone who has it will no longer be able to see this session.')) return;
+
+        this.viewShareBusy = true;
+        this.renderSessions();
+        try {
+            const batch = this.db.batch();
+            batch.delete(this.db.collection(FIRESTORE_COLLECTIONS.shares).doc(token));
+            batch.delete(this.db.collection(FIRESTORE_COLLECTIONS.shareKeys).doc(token));
+            batch.set(this.db.collection(FIRESTORE_COLLECTIONS.sessions).doc(session.id), { viewShareId: null }, { merge: true });
+            const commit = batch.commit();
+            session.viewShareId = null;
+            this.viewSharePublished.delete(token);
+            this.renderSessions();
+            await commit;
+            toast('View-only link turned off.');
+        } catch (error) {
+            console.error('Failed to turn off view-only link:', error);
+            toast('Could not turn off the view-only link. Check your connection and try again.', { type: 'error' });
+        } finally {
+            this.viewShareBusy = false;
+            this.renderSessions();
+        }
+    },
+
+    async copyViewShareLink() {
+        const link = this.getViewShareLink(this.getActiveSession()?.viewShareId);
+        if (!link) return;
+        if (await this.copyText(link)) {
+            toast('View-only link copied.', { type: 'success' });
+            return;
+        }
+        const input = this.elements.viewShareLinkInput;
+        if (input) {
+            input.value = link;
+            input.focus();
+            input.select();
+        }
+        toast('Copy failed on this browser. Select the link and copy it manually.', { type: 'error' });
+    },
+
+    async shareViewShareLink() {
+        const link = this.getViewShareLink(this.getActiveSession()?.viewShareId);
+        if (!link) return;
+        const name = this.getActiveSession()?.name || 'our group';
+        try {
+            await navigator.share({ title: `${name} on Ganan`, text: `See the expenses and balances for "${name}" on Ganan:`, url: link });
+        } catch (error) {
+            if (error?.name !== 'AbortError') this.copyViewShareLink();
+        }
+    },
+
+    /**
+     * Keep the active session's view-only copy up to date. Runs shortly after the session
+     * changes (here or on another member's device), and once when a member opens it, so a
+     * copy left behind by an older version of the app also catches up.
+     */
+    queueViewSharePublish() {
+        if (!this.canManageViewShare() || !this.getActiveSession()?.viewShareId) return;
+        if (this.viewSharePublishTimer) clearTimeout(this.viewSharePublishTimer);
+        this.viewSharePublishTimer = setTimeout(() => {
+            this.viewSharePublishTimer = null;
+            this.viewSharePublishChain = this.viewSharePublishChain
+                .then(() => this.publishViewShare())
+                .catch((error) => console.warn('Failed to update the view-only copy:', error));
+        }, 800);
+    },
+
+    async publishViewShare() {
+        if (!this.canManageViewShare()) return;
+        const session = this.getActiveSession();
+        const token = session?.viewShareId;
+        if (!token) return;
+        // Only publish what has been saved to the session, not edits still waiting to be written
+        // (their save queues another update).
+        if (this.getActiveSessionSignature() !== this.latestSessionPayloadSignature) return;
+
+        const payload = this.buildViewSharePayload(session);
+        if (this.viewSharePublished.get(token) === payload.signature) return;
+
+        const ref = this.db.collection(FIRESTORE_COLLECTIONS.shares).doc(token);
+        const existing = await ref.get();
+        // A missing copy means the link was turned off (the session will update shortly); don't bring it back.
+        if (!existing.exists) return;
+        if (existing.data()?.signature === payload.signature) {
+            this.viewSharePublished.set(token, payload.signature);
+            return;
+        }
+        // Another member may have switched sessions or turned the link off meanwhile.
+        if (this.getActiveSession()?.viewShareId !== token) return;
+        await ref.set(payload);
+        this.viewSharePublished.set(token, payload.signature);
+    },
+
     async initFirebaseAndAuth() {
+        if (this.viewOnly) {
+            this.initViewOnlyFirebase();
+            return;
+        }
         if (typeof firebase === 'undefined' || !FIREBASE_CONFIG) {
             this.authReady = true;
             this.updateAuthUI();
@@ -1087,6 +1452,36 @@ const app = {
         });
     },
 
+    /** View-only link: connect to Firestore without signing in and follow the shared copy. */
+    initViewOnlyFirebase() {
+        this.authReady = true;
+        if (typeof firebase === 'undefined' || !FIREBASE_CONFIG) {
+            this.viewShareStatus = 'error';
+            this.render();
+            return;
+        }
+        try {
+            this.firebaseApp = firebase.initializeApp(FIREBASE_CONFIG);
+            this.db = firebase.firestore();
+        } catch (error) {
+            console.error('Firebase initialization failed:', error);
+            this.viewShareStatus = 'error';
+            this.render();
+            return;
+        }
+        try {
+            const persistence = this.db.enablePersistence({ synchronizeTabs: true });
+            if (persistence && typeof persistence.catch === 'function') {
+                persistence.catch((error) => {
+                    console.warn('Firestore offline persistence is unavailable:', error?.code || error);
+                });
+            }
+        } catch (error) {
+            console.warn('Firestore offline persistence is unavailable:', error?.code || error);
+        }
+        this.startViewShareSync();
+    },
+
     updateAuthUI() {
         const {
             authStatusText,
@@ -1160,6 +1555,14 @@ const app = {
     updateStorageModeUI() {
         const badge = this.elements.storageModeBadge;
         if (!badge) return;
+
+        if (this.viewOnly) {
+            badge.textContent = 'View only';
+            badge.classList.add('mode-badge-remote');
+            badge.classList.remove('mode-badge-local');
+            badge.title = 'You can see this session but not change it';
+            return;
+        }
 
         const isRemote = this.isRemoteMode();
         badge.textContent = isRemote ? (this.remoteReady ? 'Synced' : 'Syncing') : 'Local';
@@ -1413,6 +1816,7 @@ const app = {
 
         this.writeRemoteCache();
         this.render();
+        this.queueViewSharePublish();
     },
 
     /**
@@ -1674,6 +2078,7 @@ const app = {
 
         const write = this.db.collection(FIRESTORE_COLLECTIONS.sessions).doc(sessionId).set(payload, { merge: true });
         this.queueSessionScopedCollectionsSync(sessionId, data, memberProfiles, previous);
+        this.queueViewSharePublish();
 
         try {
             await write;
@@ -2045,6 +2450,7 @@ const app = {
     },
 
     async renameSessionMember(uid) {
+        if (this.guardViewOnly()) return;
         const memberUid = String(uid || '').trim();
         const session = this.getActiveSession();
         if (!this.db || !this.currentUser?.uid || !session || !memberUid) return;
@@ -2146,6 +2552,7 @@ const app = {
     },
 
     async removeSessionMember(uid) {
+        if (this.guardViewOnly()) return;
         const memberUid = String(uid || '').trim();
         const session = this.getActiveSession();
         if (!this.db || !this.currentUser?.uid || !session || !memberUid) return;
@@ -2561,6 +2968,8 @@ const app = {
         if (!this.elements?.smartSettlementToggle) return;
 
         this.elements.smartSettlementToggle.checked = this.smartSettlement;
+        this.elements.smartSettlementToggle.disabled = this.viewOnly;
+        this.elements.collectorSelect.disabled = this.viewOnly;
         this.elements.collectorGroup.hidden = this.smartSettlement;
         this.elements.modeIndicator.textContent = this.smartSettlement
             ? 'Fewest possible transfers between people'
@@ -2597,9 +3006,11 @@ const app = {
         this.writeActiveSessionId(this.activeSessionId);
         this.loadActiveSessionData();
         this.render();
+        this.queueViewSharePublish();
     },
 
     async createSession(name) {
+        if (this.guardViewOnly()) return;
         if (this.isAwaitingAccount()) {
             toast('Still connecting to your account. Try again in a moment.');
             return;
@@ -2659,6 +3070,7 @@ const app = {
     },
 
     async renameActiveSession(name) {
+        if (this.guardViewOnly()) return;
         const trimmed = String(name || '').trim();
         if (!trimmed) return;
         if (this.isAwaitingAccount()) {
@@ -2677,6 +3089,7 @@ const app = {
         session.name = trimmed;
         this.renderSessions();
         await this.db.collection(FIRESTORE_COLLECTIONS.sessions).doc(session.id).set({ name: trimmed, updatedAt: Date.now() }, { merge: true });
+        this.queueViewSharePublish();
         toast(`Renamed to "${trimmed}".`);
     },
 
@@ -2687,6 +3100,7 @@ const app = {
     },
 
     async leaveActiveSession() {
+        if (this.guardViewOnly()) return;
         const session = this.getActiveSession();
         if (!this.db || !this.currentUser?.uid || !session) return;
         if (this.isActiveSessionOwner()) {
@@ -2712,6 +3126,7 @@ const app = {
     },
 
     async deleteActiveSession() {
+        if (this.guardViewOnly()) return;
         if (this.isAwaitingAccount()) {
             toast('Still connecting to your account. Try again in a moment.');
             return;
@@ -2749,6 +3164,18 @@ const app = {
         if (this.pendingSaveTimer) {
             clearTimeout(this.pendingSaveTimer);
             this.pendingSaveTimer = null;
+        }
+
+        if (session.viewShareId) {
+            // Take down the view-only copy too (while still a member, which the rules require).
+            try {
+                const batch = this.db.batch();
+                batch.delete(this.db.collection(FIRESTORE_COLLECTIONS.shares).doc(session.viewShareId));
+                batch.delete(this.db.collection(FIRESTORE_COLLECTIONS.shareKeys).doc(session.viewShareId));
+                await batch.commit();
+            } catch (error) {
+                console.warn('Failed to remove the view-only link:', error);
+            }
         }
 
         const peopleSnapshot = await this.db.collection(FIRESTORE_COLLECTIONS.people).where('sessionId', '==', session.id).get();
@@ -2872,6 +3299,7 @@ const app = {
     },
 
     clearAll() {
+        if (this.guardViewOnly()) return;
         const sessionName = this.getActiveSession()?.name || 'current session';
         if (!confirm(`Clear all people, expenses, and conversions in "${sessionName}"? This cannot be undone.`)) return;
 
@@ -2927,6 +3355,7 @@ const app = {
         this.renderBalances();
         this.renderSettlements();
         this.renderHomeStats();
+        this.renderViewBanner();
         this.save();
     },
 
@@ -2995,6 +3424,12 @@ const app = {
         }
 
         if (this.isSessionMenuOpen()) this.renderSessionMenu();
+        if (this.elements.sessionChip) {
+            this.elements.sessionChip.setAttribute(
+                'aria-label',
+                this.viewOnly ? `Shared session: ${this.getActiveSession()?.name || 'Session'}` : 'Switch session'
+            );
+        }
 
         const sessionOptions = this.sessions.map((session) => [String(session.id), String(session.name || 'Session')]);
         this.setSelectOptions(select, sessionOptions.length > 0 ? sessionOptions : [['', 'No sessions']]);
@@ -3029,6 +3464,7 @@ const app = {
         if (this.elements.inviteLinkInput) {
             this.elements.inviteLinkInput.value = this.getInviteLinkForActiveSession();
         }
+        this.renderViewShareControls(active);
         if (this.elements.renameSessionNameInput && document.activeElement !== this.elements.renameSessionNameInput) {
             this.elements.renameSessionNameInput.placeholder = active.name || 'New name';
         }
@@ -3102,6 +3538,33 @@ const app = {
         }
     },
 
+    /** The view-only link part of the invite card (members only). */
+    renderViewShareControls(session) {
+        const {
+            viewShareSection,
+            createViewShareBtn,
+            viewShareLinkGroup,
+            viewShareLinkInput,
+            shareViewShareBtn,
+            revokeViewShareBtn,
+            copyViewShareBtn
+        } = this.elements;
+        if (!viewShareSection) return;
+        const token = session?.viewShareId || '';
+        const canManage = this.canManageViewShare();
+        viewShareSection.hidden = !this.currentUser || this.viewOnly;
+
+        if (createViewShareBtn) {
+            createViewShareBtn.hidden = !!token;
+            createViewShareBtn.disabled = this.viewShareBusy || !canManage;
+        }
+        if (viewShareLinkGroup) viewShareLinkGroup.hidden = !token;
+        if (viewShareLinkInput) viewShareLinkInput.value = this.getViewShareLink(token);
+        if (copyViewShareBtn) copyViewShareBtn.disabled = !token;
+        if (shareViewShareBtn) shareViewShareBtn.hidden = typeof navigator.share !== 'function';
+        if (revokeViewShareBtn) revokeViewShareBtn.disabled = this.viewShareBusy || !canManage;
+    },
+
     renderPeople() {
         if (this.elements.peopleCount) this.elements.peopleCount.textContent = String(this.people.length);
 
@@ -3138,10 +3601,14 @@ const app = {
                             <span class="list-item-title">${this.escape(person)}</span>
                             <span class="list-item-sub">Paid ${currencyFormatter.format(paid)} · ${status}</span>
                         </div>
-                        <div class="list-item-actions">
+                        ${
+                            this.viewOnly
+                                ? ''
+                                : `<div class="list-item-actions">
                             <button class="icon-btn" data-action="rename-person" data-person="${this.escape(person)}" type="button" aria-label="Rename ${this.escape(person)}" title="Rename"><svg class="icon"><use href="#i-edit"/></svg></button>
                             <button class="icon-btn danger" data-action="remove-person" data-person="${this.escape(person)}" type="button" aria-label="Remove ${this.escape(person)}" title="Remove"><svg class="icon"><use href="#i-trash"/></svg></button>
-                        </div>
+                        </div>`
+                        }
                     </li>
                 `;
             })
@@ -3574,9 +4041,9 @@ const app = {
                     conversion.to.amount,
                     conversion.to.currency
                 )}</span>
-                            <button class="icon-btn danger btn-conversion-delete" data-conv-id="${this.escape(conversion.id)}" type="button" aria-label="Delete conversion" title="${
+                            ${this.viewOnly ? '' : `<button class="icon-btn danger btn-conversion-delete" data-conv-id="${this.escape(conversion.id)}" type="button" aria-label="Delete conversion" title="${
                     inUse ? 'Used by an expense; cannot delete' : 'Delete'
-                }"${inUse ? ' disabled' : ''}><svg class="icon"><use href="#i-trash"/></svg></button>
+                }"${inUse ? ' disabled' : ''}><svg class="icon"><use href="#i-trash"/></svg></button>`}
                         </div>
                         <p class="text-muted text-small">${this.escape(conversion.person)}${dateLabel ? ` · ${this.escape(dateLabel)}` : ''}${note}</p>
                         <dl class="data-grid">
@@ -3600,6 +4067,7 @@ const app = {
 
     /** Move an expense to a position in the displayed list. Returns true if the order changed. */
     moveExpenseInDisplayOrder(expenseId, toIndex) {
+        if (this.guardViewOnly()) return;
         const display = this.getExpensesInDisplayOrder();
         const from = display.findIndex((expense) => expense.id === expenseId);
         if (from === -1) return false;
@@ -3845,6 +4313,7 @@ const app = {
             originalLabel = `<span class="expense-original">${formatMoney(original.amount, original.currency)}${this.escape(rateLabel)}</span>`;
         }
 
+        if (this.viewOnly) sortable = false;
         return `
             <article class="expense-card${sortable ? ' is-sortable' : ''}" data-expense-id="${this.escape(expense.id)}">
                 ${
@@ -3862,10 +4331,14 @@ const app = {
                     actions
                         ? `<div class="expense-footer">
                     <span class="expense-split">For ${this.escape(splitLabel)}${count > 1 ? ` · ${currencyFormatter.format(perShare)} each` : ''}</span>
-                    <div class="expense-actions">
+                    ${
+                        this.viewOnly
+                            ? ''
+                            : `<div class="expense-actions">
                         <button class="icon-btn btn-edit" data-action="edit-expense" data-expense-id="${this.escape(expense.id)}" type="button" aria-label="Edit expense" title="Edit"><svg class="icon"><use href="#i-edit"/></svg></button>
                         <button class="icon-btn danger btn-delete" data-action="delete-expense" data-expense-id="${this.escape(expense.id)}" type="button" aria-label="Delete expense" title="Delete"><svg class="icon"><use href="#i-trash"/></svg></button>
-                    </div>
+                    </div>`
+                    }
                 </div>`
                         : ''
                 }
@@ -3920,6 +4393,15 @@ const app = {
         this.expenseListRenderPending = false;
         if (this.elements.expenseSearchWrap) this.elements.expenseSearchWrap.hidden = this.expenses.length < 5;
 
+        if (this.expenses.length === 0 && this.viewOnly) {
+            container.innerHTML = `
+                <div class="empty-state">
+                    <svg class="icon" aria-hidden="true"><use href="#i-receipt"/></svg>
+                    <strong>No expenses yet</strong>
+                </div>`;
+            return;
+        }
+
         if (this.expenses.length === 0) {
             container.innerHTML = `
                 <div class="empty-state">
@@ -3954,6 +4436,7 @@ const app = {
     },
 
     editExpense(expenseId) {
+        if (this.guardViewOnly()) return;
         const expense = this.expenses.find((item) => item.id === expenseId);
         if (!expense) return;
 
@@ -4161,9 +4644,13 @@ if (typeof window !== 'undefined') {
 
 document.addEventListener('DOMContentLoaded', () => {
     app.initElements();
-    // If the last visit was signed in, show that account's sessions right away from the
-    // on-device copy (instead of this device's local sessions) while sign-in is restored.
-    if (!app.loadRemoteCache()) {
+    const viewShareToken = app.getViewShareTokenFromUrl();
+    if (viewShareToken) {
+        // A view-only link: show that shared session only, read-only, without signing in.
+        app.enterViewOnlyMode(viewShareToken);
+    } else if (!app.loadRemoteCache()) {
+        // If the last visit was signed in, show that account's sessions right away from the
+        // on-device copy (instead of this device's local sessions) while sign-in is restored.
         app.loadLocalState();
     }
     app.initFirebaseAndAuth();
@@ -4221,7 +4708,10 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // --- Top-bar session switcher ------------------------------------------
-    app.elements.sessionChip?.addEventListener('click', () => app.toggleSessionMenu());
+    app.elements.sessionChip?.addEventListener('click', () => {
+        if (app.viewOnly) return;
+        app.toggleSessionMenu();
+    });
 
     app.elements.sessionMenu?.addEventListener('click', (event) => {
         const item = event.target.closest('.session-menu-item');
@@ -4331,6 +4821,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     app.elements.copyInviteBtn?.addEventListener('click', () => app.copyInviteLink());
     app.elements.shareInviteBtn?.addEventListener('click', () => app.shareInviteLink());
+    app.elements.createViewShareBtn?.addEventListener('click', runSafely('Creating view-only link', () => app.createViewShare()));
+    app.elements.copyViewShareBtn?.addEventListener('click', () => app.copyViewShareLink());
+    app.elements.shareViewShareBtn?.addEventListener('click', () => app.shareViewShareLink());
+    app.elements.revokeViewShareBtn?.addEventListener('click', runSafely('Turning off view-only link', () => app.revokeViewShare()));
 
     // --- Invite modal -------------------------------------------------------
     app.elements.invitePersonForm?.addEventListener('submit', (event) => {
@@ -4567,6 +5061,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     app.elements.expenseForm.addEventListener('submit', (event) => {
         event.preventDefault();
+        if (app.guardViewOnly()) return;
 
         const payer = app.elements.payerSelect.value;
         const currency = normalizeCurrency(app.elements.expenseCurrencyInput.value);
@@ -4709,6 +5204,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     app.elements.conversionForm.addEventListener('submit', (event) => {
         event.preventDefault();
+        if (app.guardViewOnly()) return;
 
         const person = app.elements.conversionPersonSelect.value;
         const fromCurrency = normalizeCurrency(app.elements.conversionFromCurrency.value);
@@ -4814,6 +5310,7 @@ document.addEventListener('DOMContentLoaded', () => {
     app.elements.conversionListContainer.addEventListener('click', (event) => {
         const deleteBtn = event.target.closest('.btn-conversion-delete');
         if (!deleteBtn) return;
+        if (app.guardViewOnly()) return;
 
         const conversionId = deleteBtn.getAttribute('data-conv-id');
         const conversion = app.getConversionById(conversionId);
@@ -4836,6 +5333,10 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     app.elements.smartSettlementToggle.addEventListener('change', (event) => {
+        if (app.guardViewOnly()) {
+            app.syncSettlementControls();
+            return;
+        }
         app.smartSettlement = event.target.checked;
         app.syncSettlementControls();
         app.renderSettlements();
@@ -4844,6 +5345,10 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     app.elements.collectorSelect.addEventListener('change', (event) => {
+        if (app.guardViewOnly()) {
+            app.syncSettlementControls();
+            return;
+        }
         app.collectorPerson = event.target.value || null;
         app.renderSettlements();
         app.renderHomeStats();

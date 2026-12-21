@@ -39,6 +39,11 @@ export function installFakeFirebase() {
       applySet(path, payload, merge);
       persist();
       fake.notify();
+    },
+    remoteDelete(path) {
+      delete store[path];
+      persist();
+      fake.notify();
     }
   };
   window.__fakeFirebase = fake;
@@ -124,6 +129,35 @@ export function installFakeFirebase() {
       get() {
         const data = store[path];
         return Promise.resolve({ id: idOf(path), exists: data !== undefined, data: () => clone(data) });
+      },
+      onSnapshot(next) {
+        let lastSerialized;
+        let active = true;
+        let started = false;
+        const listener = {
+          deliver() {
+            if (!active || !started) return;
+            const data = store[path];
+            const serialized = JSON.stringify(data === undefined ? null : data);
+            if (serialized === lastSerialized) return;
+            lastSerialized = serialized;
+            next({
+              id: idOf(path),
+              exists: data !== undefined,
+              data: () => clone(data),
+              metadata: { fromCache: false, hasPendingWrites: false }
+            });
+          }
+        };
+        fake.listeners.push(listener);
+        setTimeout(() => {
+          started = true;
+          listener.deliver();
+        }, 0);
+        return () => {
+          active = false;
+          fake.listeners = fake.listeners.filter((item) => item !== listener);
+        };
       }
     };
   }

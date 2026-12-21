@@ -44,6 +44,7 @@ A centralized `render()` fan-outs to page-specific renderers:
 - The `people`/`expenses` collections are a write-only mirror, updated in the background one run at a time: the first run per session after startup reconciles it with the server, later runs write only what changed
 - The sessions listener restarts with backoff after an error; an empty result from the offline cache never creates a default session
 - Newly created/joined/uploaded sessions are activated once the listener delivers them (`switchToSessionWhenAvailable`)
+- View-only links: a member creates a random token and, in one batch, writes `shareKeys/{token}` = `{sessionId}` (readable only by the session's members), `shares/{token}` = `{name, data, signature, updatedAt}` (readable by anyone, never listed, and holding no session or member ids, so it can't be turned into an invite) and `viewShareId` on the session. Members' apps republish the copy shortly after the session changes (only data already written to the session, and only when the stored `signature` differs; a copy that was taken down is never recreated). Turning the link off deletes both documents. Opening `?view={token}` loads only that copy, without signing in, hides all editing controls, and never writes anything (`save()` is a no-op)
 - Re-renders don't rebuild `<select>` options or split chips unless the people/sessions changed (rebuilding an open select closes its picker on phones)
 
 ## Testing Strategy
