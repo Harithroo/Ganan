@@ -46,3 +46,5 @@ Regression tests live in `tests/regression/expense-flow.spec.js` and validate:
 - balance and settlement correctness
 - recalculation after delete
 - local persistence after reload
+
+`tests/regression/sync.spec.js` drives the sync code against an in-page fake of the Firebase compat SDK (`tests/regression/support/fake-firebase.js`) and covers merging concurrent edits, saves on a slow connection, the startup copy of synced sessions, and the people/expenses mirror.

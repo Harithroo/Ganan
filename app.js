@@ -44,7 +44,8 @@ const STORAGE_KEYS = {
     legacyExpenses: 'ganan_expenses',
     legacyConversions: 'ganan_conversions',
     legacySmartSettlement: 'ganan_smartSettlement',
-    legacyCollectorPerson: 'ganan_collectorPerson'
+    legacyCollectorPerson: 'ganan_collectorPerson',
+    remoteCache: 'ganan_remote_cache'
 };
 
 const FIREBASE_CONFIG = window.GANAN_FIREBASE_CONFIG || window.firebaseConfig || null;
@@ -330,6 +331,16 @@ const app = {
     remoteReady: false,
     pendingActiveSessionId: null,
     loadedSessionId: null,
+    // uid of the account whose synced sessions are in `sessions` (null when showing this device's local sessions).
+    sessionsOwnerUid: null,
+    // The active session's data as last loaded from or written to Firestore, used to merge
+    // concurrent changes item by item.
+    syncBase: null,
+    sessionSyncRetryTimer: null,
+    sessionSyncRetryCount: 0,
+    mirrorSyncChain: Promise.resolve(),
+    mirrorReconciledSessions: new Set(),
+    lastRemoteCacheSerialized: '',
     expenseSearch: '',
     sessions: [],
     activeSessionId: null,
@@ -798,21 +809,44 @@ const app = {
 
     save() {
         if (this.loadingFromRemote) return;
-        if (this.currentUser && !this.remoteReady) return;
-        this.persistActiveSessionToMemory();
-        if (this.currentUser) {
+
+        if (this.sessionsOwnerUid) {
+            // Showing this account's synced sessions (possibly from the on-device copy while
+            // still connecting). Keep edits in memory and in that copy; they are written to
+            // Firestore once the account's sessions have been delivered, and merged with
+            // anything that changed there meanwhile.
+            this.persistActiveSessionToMemory();
             this.writeActiveSessionId(this.activeSessionId, 'remote');
-            this.queueRemoteSave();
+            this.writeRemoteCache();
+            if (this.remoteReady && this.currentUser?.uid === this.sessionsOwnerUid) {
+                this.queueRemoteSave();
+            }
             return;
         }
+
+        // Signed in, but this account's sessions haven't arrived yet: what's on screen is
+        // this device's local data, which must not be written anywhere.
+        if (this.currentUser) return;
+
+        this.persistActiveSessionToMemory();
         this.saveLocalState();
     },
 
-    getActiveSessionStorageKey(scope = this.currentUser ? 'remote' : 'local') {
+    /** True when the app is working with an account's synced sessions rather than this device's local ones. */
+    isRemoteMode() {
+        return !!(this.currentUser || this.sessionsOwnerUid);
+    },
+
+    /** Showing an account's sessions from the on-device copy while sign-in is still being restored. */
+    isAwaitingAccount() {
+        return !this.currentUser && !!this.sessionsOwnerUid;
+    },
+
+    getActiveSessionStorageKey(scope = this.isRemoteMode() ? 'remote' : 'local') {
         return scope === 'remote' ? STORAGE_KEYS.remoteActiveSessionId : STORAGE_KEYS.localActiveSessionId;
     },
 
-    readActiveSessionId(scope = this.currentUser ? 'remote' : 'local') {
+    readActiveSessionId(scope = this.isRemoteMode() ? 'remote' : 'local') {
         const scopedKey = this.getActiveSessionStorageKey(scope);
         const scopedValue = localStorage.getItem(scopedKey);
         if (scopedValue) return scopedValue;
@@ -828,7 +862,7 @@ const app = {
         return null;
     },
 
-    writeActiveSessionId(value, scope = this.currentUser ? 'remote' : 'local') {
+    writeActiveSessionId(value, scope = this.isRemoteMode() ? 'remote' : 'local') {
         const cleanValue = String(value || '');
         const scopedKey = this.getActiveSessionStorageKey(scope);
         localStorage.setItem(scopedKey, cleanValue);
@@ -853,6 +887,8 @@ const app = {
     },
 
     loadLocalState() {
+        this.sessionsOwnerUid = null;
+        this.remoteReady = false;
         try {
             const stored = JSON.parse(localStorage.getItem(STORAGE_KEYS.sessions) || 'null');
             this.sessions = stored && Array.isArray(stored.sessions) ? stored.sessions : [];
@@ -895,6 +931,58 @@ const app = {
         }
     },
 
+    /** Keep an on-device copy of the signed-in account's sessions so a reload can show them right away. */
+    writeRemoteCache() {
+        const uid = this.sessionsOwnerUid;
+        if (!uid || !Array.isArray(this.sessions) || this.sessions.length === 0) return;
+        try {
+            const serialized = JSON.stringify({ version: 1, uid, sessions: this.sessions });
+            if (serialized === this.lastRemoteCacheSerialized) return;
+            localStorage.setItem(STORAGE_KEYS.remoteCache, serialized);
+            this.lastRemoteCacheSerialized = serialized;
+        } catch (error) {
+            console.warn('Failed to cache synced sessions on this device:', error);
+            this.clearRemoteCache();
+        }
+    },
+
+    clearRemoteCache() {
+        this.lastRemoteCacheSerialized = '';
+        try {
+            localStorage.removeItem(STORAGE_KEYS.remoteCache);
+        } catch {
+            // ignore
+        }
+    },
+
+    /**
+     * On startup, show the last signed-in account's sessions from the on-device copy instead
+     * of this device's local sessions, while Firebase restores the sign-in and reconnects.
+     * Returns false (and changes nothing) when there is no usable copy.
+     */
+    loadRemoteCache() {
+        if (typeof firebase === 'undefined' || !FIREBASE_CONFIG) return false;
+        let cached = null;
+        try {
+            cached = JSON.parse(localStorage.getItem(STORAGE_KEYS.remoteCache) || 'null');
+        } catch {
+            cached = null;
+        }
+        const uid = typeof cached?.uid === 'string' ? cached.uid : '';
+        const sessions = Array.isArray(cached?.sessions)
+            ? cached.sessions.filter((session) => session && typeof session === 'object' && typeof session.id === 'string' && session.id)
+            : [];
+        if (!uid || sessions.length === 0) return false;
+
+        this.sessions = sessions;
+        this.sessionsOwnerUid = uid;
+        this.remoteReady = false;
+        const savedActiveId = this.readActiveSessionId('remote');
+        this.activeSessionId = sessions.some((session) => session.id === savedActiveId) ? savedActiveId : sessions[0].id;
+        this.loadActiveSessionData();
+        return true;
+    },
+
     async initFirebaseAndAuth() {
         if (typeof firebase === 'undefined' || !FIREBASE_CONFIG) {
             this.authReady = true;
@@ -912,11 +1000,31 @@ const app = {
         } catch (error) {
             console.error('Firebase initialization failed:', error);
             this.authReady = true;
+            if (this.sessionsOwnerUid) {
+                // Can't reach the account: fall back to this device's local sessions.
+                this.loadLocalState();
+                this.render();
+            }
             this.updateAuthUI();
             if (this.elements.authStatusText) {
                 this.elements.authStatusText.textContent = 'Failed to initialize Firebase. Check config.';
             }
             return;
+        }
+
+        // Keep Firestore data and not-yet-sent writes in IndexedDB, so a reload shows the
+        // last synced sessions immediately (only changes are downloaded) and edits made
+        // offline or just before a reload are not lost. Must run before any other Firestore
+        // call; if it isn't available (e.g. private browsing) Firestore keeps working in memory.
+        try {
+            const persistence = this.db.enablePersistence({ synchronizeTabs: true });
+            if (persistence && typeof persistence.catch === 'function') {
+                persistence.catch((error) => {
+                    console.warn('Firestore offline persistence is unavailable:', error?.code || error);
+                });
+            }
+        } catch (error) {
+            console.warn('Firestore offline persistence is unavailable:', error?.code || error);
         }
 
         // Complete a Google sign-in that fell back to a full-page redirect.
@@ -936,6 +1044,7 @@ const app = {
 
             if (!user) {
                 this.stopSessionSync();
+                this.clearRemoteCache();
                 this.loadLocalState();
                 this.render();
                 if (wasSignedIn) toast('Logged out. Showing sessions saved on this device.');
@@ -952,7 +1061,16 @@ const app = {
                 showPage('home');
             }
 
-            await this.ensureUserProfile(user);
+            if (this.sessionsOwnerUid && this.sessionsOwnerUid !== user.uid) {
+                // The on-device copy belongs to another account; don't show it while this one loads.
+                this.clearRemoteCache();
+                this.loadLocalState();
+                this.render();
+            }
+
+            // Don't wait for this write: it only resolves once the server acknowledges it,
+            // which on a slow connection (or offline) would hold up loading the sessions.
+            this.ensureUserProfile(user);
 
             const inviteSessionId = this.getInviteSessionId();
             if (inviteSessionId) {
@@ -1037,7 +1155,7 @@ const app = {
         const badge = this.elements.storageModeBadge;
         if (!badge) return;
 
-        const isRemote = !!this.currentUser;
+        const isRemote = this.isRemoteMode();
         badge.textContent = isRemote ? (this.remoteReady ? 'Synced' : 'Syncing') : 'Local';
         badge.classList.toggle('mode-badge-remote', isRemote);
         badge.classList.toggle('mode-badge-local', !isRemote);
@@ -1166,6 +1284,11 @@ const app = {
             this.sessionsUnsubscribe();
             this.sessionsUnsubscribe = null;
         }
+        if (this.sessionSyncRetryTimer) {
+            clearTimeout(this.sessionSyncRetryTimer);
+            this.sessionSyncRetryTimer = null;
+        }
+        this.sessionSyncRetryCount = 0;
         if (this.pendingSaveTimer) {
             clearTimeout(this.pendingSaveTimer);
             this.pendingSaveTimer = null;
@@ -1174,18 +1297,34 @@ const app = {
 
     startSessionSync() {
         if (!this.db || !this.currentUser?.uid) return;
-        this.stopSessionSync();
+        const uid = this.currentUser.uid;
 
-        this.sessionsUnsubscribe = this.db
+        // Replace any existing listener, but keep a pending save: it still has to be written.
+        if (this.sessionsUnsubscribe) {
+            this.sessionsUnsubscribe();
+            this.sessionsUnsubscribe = null;
+        }
+        if (this.sessionSyncRetryTimer) {
+            clearTimeout(this.sessionSyncRetryTimer);
+            this.sessionSyncRetryTimer = null;
+        }
+
+        const unsubscribe = this.db
             .collection(FIRESTORE_COLLECTIONS.sessions)
-            .where('memberIds', 'array-contains', this.currentUser.uid)
+            .where('memberIds', 'array-contains', uid)
             .onSnapshot(
                 async (snapshot) => {
+                    if (this.currentUser?.uid !== uid) return;
+                    this.sessionSyncRetryCount = 0;
+
                     const nextSessions = snapshot.docs
                         .map((doc) => ({ id: doc.id, ...doc.data() }))
                         .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
 
                     if (nextSessions.length === 0) {
+                        // An empty result from the offline cache only means nothing is cached
+                        // yet; wait for the server before deciding the account has no sessions.
+                        if (snapshot.metadata?.fromCache) return;
                         try {
                             await this.createDefaultRemoteSession();
                         } catch (error) {
@@ -1199,14 +1338,37 @@ const app = {
                 },
                 (error) => {
                     console.error('Failed to sync sessions:', error);
-                    toast('Failed to sync sessions. Check your connection.', { type: 'error' });
+                    // The listener stops after an error; start a new one after a short wait so
+                    // the app doesn't stay stuck on "Syncing".
+                    if (this.sessionsUnsubscribe === unsubscribe) this.sessionsUnsubscribe = null;
+                    if (this.currentUser?.uid !== uid) return;
+                    if (this.sessionSyncRetryCount === 0) {
+                        toast('Failed to sync sessions. Retrying…', { type: 'error' });
+                    }
+                    const delay = Math.min(60000, 2000 * 2 ** this.sessionSyncRetryCount);
+                    this.sessionSyncRetryCount += 1;
+                    if (this.sessionSyncRetryTimer) clearTimeout(this.sessionSyncRetryTimer);
+                    this.sessionSyncRetryTimer = setTimeout(() => {
+                        this.sessionSyncRetryTimer = null;
+                        if (this.currentUser?.uid === uid && !this.sessionsUnsubscribe) {
+                            this.startSessionSync();
+                        }
+                    }, delay);
                 }
             );
+        this.sessionsUnsubscribe = unsubscribe;
     },
 
     applyRemoteSessions(nextSessions) {
-        const hasLocalUnsavedChanges = !!this.pendingSaveTimer;
+        const uid = this.currentUser?.uid || null;
+        const wasReady = this.remoteReady;
+        // True when what's on screen already is this account's data (an earlier snapshot, or
+        // the on-device copy shown at startup), so local edits to it can be kept.
+        const sameAccount = !!uid && this.sessionsOwnerUid === uid;
+        const previousActive = this.getActiveSession();
+
         this.sessions = nextSessions;
+        this.sessionsOwnerUid = uid;
 
         const exists = (candidate) => !!candidate && this.sessions.some((session) => session.id === candidate);
         const inviteSessionId = this.getInviteSessionId();
@@ -1228,33 +1390,171 @@ const app = {
             nextActiveId = this.sessions[0].id;
         }
 
-        const sessionChanged = !this.remoteReady || nextActiveId !== this.loadedSessionId;
+        const sessionChanged = nextActiveId !== this.loadedSessionId || (!wasReady && !sameAccount);
+        if (sessionChanged && wasReady && sameAccount) {
+            // Moving away from the session on screen: send its unsaved edits first.
+            this.flushPendingRemoteSave();
+        }
         this.activeSessionId = nextActiveId;
         this.remoteReady = true;
         this.writeActiveSessionId(this.activeSessionId, 'remote');
 
-        if (!sessionChanged && hasLocalUnsavedChanges) {
-            // Local edits haven't been flushed yet; keep them instead of the (older) remote copy.
-            this.persistActiveSessionToMemory();
-        } else if (sessionChanged) {
+        if (sessionChanged) {
             this.loadActiveSessionData();
         } else {
-            const remote = this.getActiveSession()?.data || {};
-            const remoteSignature = stableStringify({
-                activeSessionId: this.activeSessionId,
-                people: remote.people || [],
-                expenses: remote.expenses || [],
-                conversions: remote.conversions || [],
-                smartSettlement: typeof remote.smartSettlement === 'boolean' ? remote.smartSettlement : true,
-                collectorPerson: remote.collectorPerson || null
-            });
-            if (remoteSignature !== this.getActiveSessionSignature()) {
-                // A collaborator changed something: reload data but keep any in-progress form input.
-                this.loadActiveSessionData({ preserveDraft: true });
-            }
+            this.reconcileActiveSessionWithRemote(previousActive);
         }
 
+        this.writeRemoteCache();
         this.render();
+    },
+
+    /**
+     * The active session was updated in Firestore (by us or a collaborator). Bring the
+     * local copy up to date without losing local edits that haven't been written yet.
+     */
+    reconcileActiveSessionWithRemote(previousActive) {
+        const session = this.getActiveSession();
+        if (!session) return;
+
+        const remote = this.normalizeSessionData(session.data || {});
+        const remoteSignature = this.getSessionDataSignature(session.id, remote);
+        const localSignature = this.getActiveSessionSignature();
+        const hasUnsavedLocalEdits = localSignature !== this.latestSessionPayloadSignature;
+
+        if (hasUnsavedLocalEdits && previousActive?.id === session.id && this.syncBase?.sessionId === session.id) {
+            // Member links can be edited locally too (renaming a linked person); keep those edits.
+            session.memberProfiles = this.mergeMemberProfiles(this.syncBase.memberProfiles, previousActive.memberProfiles, session.memberProfiles);
+        }
+
+        if (remoteSignature === localSignature) {
+            // Already in sync (typically the echo of our own save).
+            this.markSessionSynced(remoteSignature, remote, session.memberProfiles);
+            return;
+        }
+
+        if (!hasUnsavedLocalEdits) {
+            // A collaborator changed something: reload data but keep any in-progress form input.
+            this.loadActiveSessionData({ preserveDraft: true });
+            return;
+        }
+
+        if (remoteSignature === this.latestSessionPayloadSignature) {
+            // Nothing new on the server; keep the local edits, they'll be saved shortly.
+            this.persistActiveSessionToMemory();
+            return;
+        }
+
+        // Both sides changed. Merge item by item so neither the local edit nor the
+        // collaborator's change is lost; the merged result is then saved. (Items are matched
+        // by id, so very old data without ids keeps the local copy instead.)
+        const hasIds = (items) => (Array.isArray(items) ? items : []).every((item) => item && item.id);
+        const canMerge = hasIds(session.data?.expenses) && hasIds(session.data?.conversions);
+        const base = canMerge && this.syncBase?.sessionId === session.id ? this.syncBase.data : null;
+        const merged = this.normalizeSessionData(this.mergeSessionData(base, this.getActiveSessionDataPayload(), remote));
+        this.people = merged.people;
+        this.expenses = merged.expenses;
+        this.conversions = merged.conversions;
+        this.smartSettlement = merged.smartSettlement;
+        this.collectorPerson = merged.collectorPerson;
+        // What the server has now is the base for the next merge.
+        this.markSessionSynced(remoteSignature, remote, session.memberProfiles);
+        this.persistActiveSessionToMemory();
+
+        if (this.editingExpenseId && !this.expenses.some((expense) => expense.id === this.editingExpenseId)) {
+            this.resetExpenseForm();
+        }
+        this.conversionAllocationsContextKey = null;
+        this.fxAllocationsContextKey = null;
+        this.syncSettlementControls();
+    },
+
+    /**
+     * Three-way merge of session data. `base` is what both sides started from; items
+     * (expenses, conversions) are matched by id. A local change to an item wins over the
+     * remote copy of that item; everything the other side added, changed or removed is kept.
+     */
+    mergeSessionData(base, local, remote) {
+        if (!base) return local;
+        const sig = (value) => stableStringify(value === undefined ? null : value);
+        const list = (value) => (Array.isArray(value) ? value : []);
+
+        const mergeById = (baseItems, localItems, remoteItems) => {
+            const toMap = (items) => new Map(list(items).filter((item) => item?.id).map((item) => [item.id, item]));
+            const baseMap = toMap(baseItems);
+            const localMap = toMap(localItems);
+            const remoteMap = toMap(remoteItems);
+            const merged = [];
+
+            list(localItems).forEach((item) => {
+                if (!item?.id) return;
+                const baseItem = baseMap.get(item.id);
+                if (!baseItem || sig(item) !== sig(baseItem)) {
+                    // Added or edited here.
+                    merged.push(item);
+                } else if (remoteMap.has(item.id)) {
+                    // Untouched here: take the server's (possibly updated) copy.
+                    merged.push(remoteMap.get(item.id));
+                }
+                // Otherwise it was deleted remotely.
+            });
+
+            list(remoteItems).forEach((item) => {
+                if (!item?.id || baseMap.has(item.id) || localMap.has(item.id)) return;
+                // Added remotely.
+                merged.push(item);
+            });
+
+            return merged;
+        };
+
+        const expenses = mergeById(base.expenses, local.expenses, remote.expenses);
+        const conversions = mergeById(base.conversions, local.conversions, remote.conversions);
+
+        const basePeople = new Set(list(base.people));
+        const remotePeople = new Set(list(remote.people));
+        const people = list(local.people).filter((person) => !(basePeople.has(person) && !remotePeople.has(person)));
+        list(remote.people).forEach((person) => {
+            if (!basePeople.has(person) && !people.includes(person)) people.push(person);
+        });
+        // Never drop someone an expense or conversion still refers to (that would drop the expense).
+        const referenced = [];
+        expenses.forEach((expense) => referenced.push(expense?.payer, ...list(expense?.for)));
+        conversions.forEach((conversion) => referenced.push(conversion?.person));
+        referenced.forEach((person) => {
+            if (person && !people.includes(person)) people.push(person);
+        });
+
+        const pick = (key) => (sig(local[key]) !== sig(base[key]) ? local[key] : remote[key]);
+
+        return {
+            people,
+            expenses,
+            conversions,
+            smartSettlement: pick('smartSettlement'),
+            collectorPerson: pick('collectorPerson')
+        };
+    },
+
+    mergeMemberProfiles(base, local, remote) {
+        const merged = { ...(remote && typeof remote === 'object' ? remote : {}) };
+        const baseProfiles = base && typeof base === 'object' ? base : {};
+        Object.entries(local && typeof local === 'object' ? local : {}).forEach(([uid, name]) => {
+            if ((name ?? null) !== (baseProfiles[uid] ?? null)) merged[uid] = name;
+        });
+        return merged;
+    },
+
+    /** Record `data` as what Firestore has for the active session. */
+    markSessionSynced(signature, data, memberProfiles) {
+        this.latestSessionPayloadSignature = signature;
+        let snapshot = null;
+        try {
+            snapshot = JSON.parse(JSON.stringify({ data: data || {}, memberProfiles: memberProfiles || {} }));
+        } catch {
+            snapshot = null;
+        }
+        this.syncBase = snapshot ? { sessionId: this.activeSessionId, data: snapshot.data, memberProfiles: snapshot.memberProfiles } : null;
     },
 
     /**
@@ -1306,46 +1606,78 @@ const app = {
         return value;
     },
 
-    getActiveSessionSignature() {
+    getSessionDataSignature(sessionId, data) {
         return stableStringify({
-            activeSessionId: this.activeSessionId,
-            people: this.people,
-            expenses: this.expenses,
-            conversions: this.conversions,
-            smartSettlement: this.smartSettlement,
-            collectorPerson: this.collectorPerson
+            activeSessionId: sessionId,
+            people: data?.people || [],
+            expenses: data?.expenses || [],
+            conversions: data?.conversions || [],
+            smartSettlement: typeof data?.smartSettlement === 'boolean' ? data.smartSettlement : true,
+            collectorPerson: data?.collectorPerson || null
         });
+    },
+
+    getActiveSessionSignature() {
+        return this.getSessionDataSignature(this.activeSessionId, this.getActiveSessionDataPayload());
     },
 
     async flushActiveSessionToFirestore() {
         if (!this.db || !this.currentUser?.uid || !this.activeSessionId) return;
+        if (!this.remoteReady || this.sessionsOwnerUid !== this.currentUser.uid) return;
         const signature = this.getActiveSessionSignature();
         if (signature === this.latestSessionPayloadSignature) return;
 
         const session = this.getActiveSession();
         if (!session) return;
+        const sessionId = session.id;
 
-        const memberProfiles = session.memberProfiles || {};
-        const memberIds = Array.from(new Set([...(Array.isArray(session.memberIds) ? session.memberIds : []), this.currentUser.uid]));
+        const memberProfiles = session.memberProfiles && typeof session.memberProfiles === 'object' ? session.memberProfiles : {};
+        const data = this.sanitizeForFirestore(this.getActiveSessionDataPayload());
+        // Only the session data (and member links, which renaming a person updates) is written
+        // here. Name, members and owner are changed by their own actions; rewriting them from
+        // this device's copy could undo a rename, a join or a removal made elsewhere.
         const payload = this.sanitizeForFirestore({
-            name: session.name || 'Session',
-            ownerId: session.ownerId || this.currentUser.uid,
-            memberIds,
+            ...(session.ownerId ? {} : { ownerId: this.currentUser.uid }),
             memberProfiles,
-            createdAt: Number(session.createdAt) || Date.now(),
             updatedAt: Date.now(),
-            data: {
-                people: this.people,
-                expenses: this.expenses,
-                conversions: this.conversions,
-                smartSettlement: this.smartSettlement,
-                collectorPerson: this.collectorPerson
-            }
+            data
         });
 
-        await this.db.collection(FIRESTORE_COLLECTIONS.sessions).doc(this.activeSessionId).set(payload, { merge: true });
-        await this.syncSessionScopedCollections(this.activeSessionId, payload.data, memberProfiles);
-        this.latestSessionPayloadSignature = signature;
+        const previous = this.syncBase?.sessionId === sessionId ? this.syncBase : null;
+        // Firestore applies the write locally right away and sends writes in order, so the
+        // next edit is compared against this one rather than waiting for the server to answer.
+        this.markSessionSynced(signature, data, memberProfiles);
+
+        const write = this.db.collection(FIRESTORE_COLLECTIONS.sessions).doc(sessionId).set(payload, { merge: true });
+        this.queueSessionScopedCollectionsSync(sessionId, data, memberProfiles, previous);
+
+        try {
+            await write;
+        } catch (error) {
+            toast('Could not save your latest changes. Check your connection and try again.', { type: 'error' });
+            throw error;
+        }
+    },
+
+    /**
+     * Mirror the session into the people/expenses collections in the background, one run at
+     * a time so runs can't interleave. The first run for a session after the app starts
+     * reconciles the mirror with the server; later runs only write what changed.
+     */
+    queueSessionScopedCollectionsSync(sessionId, data, memberProfiles, previous = null) {
+        const task = async () => {
+            if (previous && this.mirrorReconciledSessions.has(sessionId)) {
+                await this.syncSessionScopedCollections(sessionId, data, memberProfiles, previous);
+                return;
+            }
+            await this.syncSessionScopedCollections(sessionId, data, memberProfiles);
+            this.mirrorReconciledSessions.add(sessionId);
+        };
+        const run = this.mirrorSyncChain.then(task);
+        this.mirrorSyncChain = run.catch((error) => {
+            console.error('Failed to sync session people/expenses:', error);
+        });
+        return this.mirrorSyncChain;
     },
 
     /** Firestore batches are capped at 500 writes; commit in chunks. */
@@ -1358,29 +1690,102 @@ const app = {
         }
     },
 
-    async syncSessionScopedCollections(sessionId, data, memberProfiles) {
+    /**
+     * Write the session's people and expenses to their own collections. With `previous`
+     * (the data this mirror was last synced to), only the differences are written;
+     * without it, the existing documents are read and brought fully in line.
+     */
+    async syncSessionScopedCollections(sessionId, data, memberProfiles, previous = null) {
         if (!this.db || !sessionId) return;
 
-        const reverseMemberMap = new Map();
-        Object.entries(memberProfiles || {}).forEach(([uid, personName]) => {
-            if (!personName) return;
-            reverseMemberMap.set(String(personName), uid);
+        const linkedUsers = (profiles) => {
+            const map = new Map();
+            Object.entries(profiles || {}).forEach(([uid, personName]) => {
+                if (!personName) return;
+                map.set(String(personName), uid);
+            });
+            return map;
+        };
+        const reverseMemberMap = linkedUsers(memberProfiles);
+        const personDocId = (personName) => `${sessionId}__${encodeURIComponent(String(personName)).slice(0, 120)}`;
+        const personPayload = (personName) => ({
+            sessionId,
+            name: personName,
+            linkedUserId: reverseMemberMap.get(String(personName)) || null,
+            updatedAt: Date.now()
         });
+        const expensePayload = (expense) =>
+            this.sanitizeForFirestore({
+                ...expense,
+                sessionId,
+                updatedAt: Date.now()
+            });
+        const peopleCollection = this.db.collection(FIRESTORE_COLLECTIONS.people);
+        const expenseCollection = this.db.collection(FIRESTORE_COLLECTIONS.expenses);
 
-        const peopleSnapshot = await this.db.collection(FIRESTORE_COLLECTIONS.people).where('sessionId', '==', sessionId).get();
+        if (previous) {
+            const previousData = previous.data || {};
+            const previousLinks = linkedUsers(previous.memberProfiles);
+            const desiredPeopleIds = new Set((data.people || []).map(personDocId));
+            const upserts = [];
+            const deletes = [];
+
+            const previousPeople = new Set((previousData.people || []).map(String));
+            (data.people || []).forEach((personName) => {
+                const key = String(personName);
+                if (previousPeople.has(key) && (previousLinks.get(key) || null) === (reverseMemberMap.get(key) || null)) return;
+                const ref = peopleCollection.doc(personDocId(personName));
+                const payload = personPayload(personName);
+                upserts.push((batch) => batch.set(ref, payload, { merge: true }));
+            });
+            previousPeople.forEach((key) => {
+                const docId = personDocId(key);
+                if (!desiredPeopleIds.has(docId)) deletes.push(peopleCollection.doc(docId));
+            });
+
+            const previousExpenses = new Map(
+                (previousData.expenses || []).filter((expense) => expense?.id).map((expense) => [expense.id, stableStringify(expense)])
+            );
+            const desiredExpenseIds = new Set();
+            (data.expenses || []).forEach((expense) => {
+                if (!expense?.id) return;
+                desiredExpenseIds.add(expense.id);
+                if (previousExpenses.get(expense.id) === stableStringify(expense)) return;
+                const ref = expenseCollection.doc(expense.id);
+                const payload = expensePayload(expense);
+                upserts.push((batch) => batch.set(ref, payload, { merge: true }));
+            });
+            previousExpenses.forEach((_, expenseId) => {
+                if (!desiredExpenseIds.has(expenseId)) deletes.push(expenseCollection.doc(expenseId));
+            });
+
+            // Deletes go one by one: a document that was never mirrored can't be deleted and
+            // must not take the other writes down with it.
+            await Promise.all([
+                this.commitWriteOps(upserts),
+                ...deletes.map((ref) =>
+                    ref.delete().catch((error) => {
+                        console.warn('Failed to delete mirrored document:', ref.id, error?.code || error);
+                    })
+                )
+            ]);
+            return;
+        }
+
+        const peopleSnapshot = await peopleCollection.where('sessionId', '==', sessionId).get();
+        const existingPeople = new Map(peopleSnapshot.docs.map((doc) => [doc.id, doc]));
         const desiredPeopleIds = new Set();
         const peopleOps = [];
 
         (data.people || []).forEach((personName) => {
-            const docId = `${sessionId}__${encodeURIComponent(String(personName)).slice(0, 120)}`;
+            const docId = personDocId(personName);
             desiredPeopleIds.add(docId);
-            const ref = this.db.collection(FIRESTORE_COLLECTIONS.people).doc(docId);
-            const payload = {
-                sessionId,
-                name: personName,
-                linkedUserId: reverseMemberMap.get(String(personName)) || null,
-                updatedAt: Date.now()
-            };
+            const payload = personPayload(personName);
+            const existing = existingPeople.get(docId)?.data();
+            if (existing && existing.sessionId === sessionId && existing.name === payload.name && (existing.linkedUserId ?? null) === payload.linkedUserId) {
+                return;
+            }
+            const ref = peopleCollection.doc(docId);
             peopleOps.push((batch) => batch.set(ref, payload, { merge: true }));
         });
 
@@ -1391,19 +1796,24 @@ const app = {
         });
         await this.commitWriteOps(peopleOps);
 
-        const expenseSnapshot = await this.db.collection(FIRESTORE_COLLECTIONS.expenses).where('sessionId', '==', sessionId).get();
+        const expenseSnapshot = await expenseCollection.where('sessionId', '==', sessionId).get();
+        const existingExpenses = new Map(expenseSnapshot.docs.map((doc) => [doc.id, doc]));
         const desiredExpenseIds = new Set();
         const expenseOps = [];
+        const withoutMirrorFields = (value) => {
+            const { sessionId: _sessionId, updatedAt: _updatedAt, ...rest } = value || {};
+            return rest;
+        };
 
         (data.expenses || []).forEach((expense) => {
             if (!expense?.id) return;
             desiredExpenseIds.add(expense.id);
-            const ref = this.db.collection(FIRESTORE_COLLECTIONS.expenses).doc(expense.id);
-            const payload = this.sanitizeForFirestore({
-                ...expense,
-                sessionId,
-                updatedAt: Date.now()
-            });
+            const payload = expensePayload(expense);
+            const existing = existingExpenses.get(expense.id)?.data();
+            if (existing && existing.sessionId === sessionId && stableStringify(withoutMirrorFields(existing)) === stableStringify(withoutMirrorFields(payload))) {
+                return;
+            }
+            const ref = expenseCollection.doc(expense.id);
             expenseOps.push((batch) => batch.set(ref, payload, { merge: true }));
         });
 
@@ -1705,8 +2115,9 @@ const app = {
                 { merge: true }
             );
 
-        await this.syncSessionScopedCollections(session.id, payloadData, updatedProfiles);
-        this.latestSessionPayloadSignature = this.getActiveSessionSignature();
+        const previous = this.syncBase?.sessionId === session.id ? this.syncBase : null;
+        this.markSessionSynced(this.getActiveSessionSignature(), payloadData, updatedProfiles);
+        this.queueSessionScopedCollectionsSync(session.id, payloadData, updatedProfiles, previous);
         this.render();
     },
 
@@ -1749,7 +2160,8 @@ const app = {
                 { merge: true }
             );
 
-        await this.syncSessionScopedCollections(session.id, this.getActiveSessionDataPayload(), updatedProfiles);
+        // Re-sync the people mirror so the removed member is no longer linked.
+        this.queueSessionScopedCollectionsSync(session.id, this.sanitizeForFirestore(this.getActiveSessionDataPayload()), updatedProfiles);
         this.render();
         toast(`Removed "${memberName}" from the session.`);
     },
@@ -2034,7 +2446,12 @@ const app = {
     async logout() {
         if (!this.auth) return;
         const pending = this.flushPendingRemoteSave();
-        if (pending) await pending;
+        if (pending) {
+            // The write is queued locally either way; don't hang the logout if the server
+            // is slow or unreachable.
+            await Promise.race([pending, new Promise((resolve) => setTimeout(resolve, 3000))]);
+        }
+        this.clearRemoteCache();
         await this.auth.signOut();
     },
 
@@ -2043,12 +2460,8 @@ const app = {
         return this.sessions.find((session) => session.id === this.activeSessionId) || null;
     },
 
-    loadActiveSessionData({ preserveDraft = false } = {}) {
-        const session = this.getActiveSession();
-        const data = session?.data || {};
-        const sameSession = this.loadedSessionId === (session?.id || null);
-        this.loadedSessionId = session?.id || null;
-
+    /** A cleaned-up deep copy of stored session data (the same clean-up applied when a session is loaded). */
+    normalizeSessionData(data) {
         const clone = (value, fallback) => {
             try {
                 return value ? JSON.parse(JSON.stringify(value)) : fallback;
@@ -2057,20 +2470,59 @@ const app = {
             }
         };
 
-        this.people = clone(data.people, []);
-        this.expenses = clone(data.expenses, []);
-        this.conversions = clone(data.conversions, []);
-        this.smartSettlement = typeof data.smartSettlement === 'boolean' ? data.smartSettlement : true;
-        this.collectorPerson = data.collectorPerson || null;
+        const saved = {
+            people: this.people,
+            expenses: this.expenses,
+            conversions: this.conversions,
+            smartSettlement: this.smartSettlement,
+            collectorPerson: this.collectorPerson
+        };
 
-        this.migrateData();
+        try {
+            this.people = clone(data?.people, []);
+            this.expenses = clone(data?.expenses, []);
+            this.conversions = clone(data?.conversions, []);
+            this.smartSettlement = typeof data?.smartSettlement === 'boolean' ? data.smartSettlement : true;
+            this.collectorPerson = data?.collectorPerson || null;
 
-        if (this.people.length > 0 && (!this.collectorPerson || !this.people.includes(this.collectorPerson))) {
-            this.collectorPerson = this.people[0];
+            this.migrateData();
+
+            if (this.people.length > 0 && (!this.collectorPerson || !this.people.includes(this.collectorPerson))) {
+                this.collectorPerson = this.people[0];
+            }
+
+            return {
+                people: this.people,
+                expenses: this.expenses,
+                conversions: this.conversions,
+                smartSettlement: this.smartSettlement,
+                collectorPerson: this.collectorPerson
+            };
+        } finally {
+            this.people = saved.people;
+            this.expenses = saved.expenses;
+            this.conversions = saved.conversions;
+            this.smartSettlement = saved.smartSettlement;
+            this.collectorPerson = saved.collectorPerson;
         }
+    },
 
-        // Record what we loaded so the next save only writes when something really changed.
-        this.latestSessionPayloadSignature = this.getActiveSessionSignature();
+    loadActiveSessionData({ preserveDraft = false } = {}) {
+        const session = this.getActiveSession();
+        const data = session?.data || {};
+        const sameSession = this.loadedSessionId === (session?.id || null);
+        this.loadedSessionId = session?.id || null;
+
+        const normalized = this.normalizeSessionData(data);
+        this.people = normalized.people;
+        this.expenses = normalized.expenses;
+        this.conversions = normalized.conversions;
+        this.smartSettlement = normalized.smartSettlement;
+        this.collectorPerson = normalized.collectorPerson;
+
+        // Record what we loaded so the next save only writes when something really changed,
+        // and so later remote changes can be merged with local edits.
+        this.markSessionSynced(this.getActiveSessionSignature(), this.getActiveSessionDataPayload(), session?.memberProfiles);
 
         const keepDraft = preserveDraft && sameSession;
         if (!keepDraft || (this.editingExpenseId && !this.expenses.some((expense) => expense.id === this.editingExpenseId))) {
@@ -2124,6 +2576,10 @@ const app = {
     },
 
     async createSession(name) {
+        if (this.isAwaitingAccount()) {
+            toast('Still connecting to your account. Try again in a moment.');
+            return;
+        }
         const trimmed = String(name || '').trim();
         const sessionName = trimmed || `Session ${this.sessions.length + 1}`;
         const now = Date.now();
@@ -2181,6 +2637,10 @@ const app = {
     async renameActiveSession(name) {
         const trimmed = String(name || '').trim();
         if (!trimmed) return;
+        if (this.isAwaitingAccount()) {
+            toast('Still connecting to your account. Try again in a moment.');
+            return;
+        }
         const session = this.getActiveSession();
         if (!session) return;
         if (!this.db || !this.currentUser?.uid) {
@@ -2228,6 +2688,10 @@ const app = {
     },
 
     async deleteActiveSession() {
+        if (this.isAwaitingAccount()) {
+            toast('Still connecting to your account. Try again in a moment.');
+            return;
+        }
         if (this.sessions.length <= 1) {
             toast('You must keep at least one session. Create another one first.', { type: 'error' });
             return;
@@ -2506,12 +2970,9 @@ const app = {
                 : 'Saved on this device only. Sign in to sync and share sessions.';
         }
 
-        const options = this.sessions
-            .map((session) => `<option value="${this.escape(session.id)}">${this.escape(session.name || 'Session')}</option>`)
-            .join('');
-
-        select.innerHTML = options || '<option value="">No sessions</option>';
-        select.value = this.activeSessionId || this.sessions[0]?.id || '';
+        const sessionOptions = this.sessions.map((session) => [String(session.id), String(session.name || 'Session')]);
+        this.setSelectOptions(select, sessionOptions.length > 0 ? sessionOptions : [['', 'No sessions']]);
+        this.setSelectValue(select, this.activeSessionId || this.sessions[0]?.id || '');
 
         const active = this.getActiveSession();
         if (!active) {
@@ -2661,53 +3122,69 @@ const app = {
             .join('');
     },
 
-    renderExpenseForm() {
-        const previousPayer = this.elements.payerSelect.value;
-        const previousCollector = this.elements.collectorSelect.value;
-        const previousConversionPerson = this.elements.conversionPersonSelect.value;
-
-        const buildOptions = (placeholder) => [
-            `<option value="">${placeholder}</option>`,
-            ...this.people.map((person) => `<option value="${this.escape(person)}">${this.escape(person)}</option>`)
-        ].join('');
-
-        this.elements.payerSelect.innerHTML = buildOptions('Select person');
-        this.elements.collectorSelect.innerHTML = buildOptions('Select person to collect');
-        this.elements.conversionPersonSelect.innerHTML = buildOptions('Select person');
-
-        if (previousPayer && this.people.includes(previousPayer)) {
-            this.elements.payerSelect.value = previousPayer;
-        } else if (!this.editingExpenseId) {
-            const defaultPayer = this.getDefaultPayer();
-            if (defaultPayer) this.elements.payerSelect.value = defaultPayer;
+    /**
+     * Replace a select's options only when they actually changed. Rebuilding the options of
+     * an open <select> closes its picker on phones, and render() runs on every sync update.
+     */
+    setSelectOptions(select, options) {
+        const key = JSON.stringify(options);
+        if (select.dataset.optionsKey === key) return false;
+        const previousValue = select.value;
+        select.innerHTML = options.map(([value, label]) => `<option value="${this.escape(value)}">${this.escape(label)}</option>`).join('');
+        select.dataset.optionsKey = key;
+        if (previousValue && options.some(([value]) => value === previousValue)) {
+            select.value = previousValue;
         }
-        if (previousCollector) this.elements.collectorSelect.value = previousCollector;
-        if (previousConversionPerson) this.elements.conversionPersonSelect.value = previousConversionPerson;
+        return true;
+    },
+
+    setSelectValue(select, value) {
+        if (select.value !== value) select.value = value;
+    },
+
+    renderExpenseForm() {
+        const personOptions = (placeholder) => [['', placeholder], ...this.people.map((person) => [person, person])];
+
+        this.setSelectOptions(this.elements.payerSelect, personOptions('Select person'));
+        this.setSelectOptions(this.elements.collectorSelect, personOptions('Select person to collect'));
+        this.setSelectOptions(this.elements.conversionPersonSelect, personOptions('Select person'));
+
+        const payer = this.elements.payerSelect.value;
+        if (!(payer && this.people.includes(payer)) && !this.editingExpenseId) {
+            const defaultPayer = this.getDefaultPayer();
+            if (defaultPayer) this.setSelectValue(this.elements.payerSelect, defaultPayer);
+        }
 
         if (this.collectorPerson) {
-            this.elements.collectorSelect.value = this.collectorPerson;
+            this.setSelectValue(this.elements.collectorSelect, this.collectorPerson);
         }
 
         // Preserve the user's beneficiary selection across re-renders (e.g. a sync
-        // update arriving while they fill the form). New people default to selected
-        // unless an existing expense is being edited.
-        const previousChecks = new Map();
-        this.elements.beneficiariesContainer.querySelectorAll('.beneficiary-checkbox').forEach((checkbox) => {
-            previousChecks.set(checkbox.value, checkbox.checked);
-        });
-        const editing = this.editingExpenseId ? this.expenses.find((expense) => expense.id === this.editingExpenseId) : null;
+        // update arriving while they fill the form): the chips are only rebuilt when the
+        // people change. New people default to selected unless an existing expense is
+        // being edited.
+        const container = this.elements.beneficiariesContainer;
+        const peopleKey = JSON.stringify(this.people);
+        if (container.dataset.peopleKey !== peopleKey) {
+            const previousChecks = new Map();
+            container.querySelectorAll('.beneficiary-checkbox').forEach((checkbox) => {
+                previousChecks.set(checkbox.value, checkbox.checked);
+            });
+            const editing = this.editingExpenseId ? this.expenses.find((expense) => expense.id === this.editingExpenseId) : null;
 
-        this.elements.beneficiariesContainer.innerHTML = this.people
-            .map((person) => {
-                const checked = previousChecks.has(person) ? previousChecks.get(person) : editing ? editing.for.includes(person) : true;
-                return `
+            container.innerHTML = this.people
+                .map((person) => {
+                    const checked = previousChecks.has(person) ? previousChecks.get(person) : editing ? editing.for.includes(person) : true;
+                    return `
                     <label class="chip">
                         <input type="checkbox" value="${this.escape(person)}" class="beneficiary-checkbox"${checked ? ' checked' : ''}>
                         <span>${this.escape(person)}</span>
                     </label>
                 `;
-            })
-            .join('');
+                })
+                .join('');
+            container.dataset.peopleKey = peopleKey;
+        }
 
         const noPeople = this.people.length === 0;
         if (this.elements.expenseNoPeopleNotice) this.elements.expenseNoPeopleNotice.hidden = !noPeople;
@@ -3420,9 +3897,24 @@ if (typeof window !== 'undefined') {
 
 document.addEventListener('DOMContentLoaded', () => {
     app.initElements();
-    app.loadLocalState();
+    // If the last visit was signed in, show that account's sessions right away from the
+    // on-device copy (instead of this device's local sessions) while sign-in is restored.
+    if (!app.loadRemoteCache()) {
+        app.loadLocalState();
+    }
     app.initFirebaseAndAuth();
     app.syncSettlementControls();
+
+    // Send a pending save right away when the app is hidden, closed or reloaded, instead of
+    // waiting for the save timer (which a reload would cancel).
+    const flushBeforeLeaving = () => {
+        app.flushPendingRemoteSave();
+        app.writeRemoteCache();
+    };
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') flushBeforeLeaving();
+    });
+    window.addEventListener('pagehide', flushBeforeLeaving);
 
     const runSafely = (label, fn) => async (...args) => {
         try {

@@ -16,13 +16,15 @@
 - [x] Active session ID stored and restored
 - [x] Local/remote active-session separation
 - [x] Auth-missing fallback works in local mode
+- [x] Signed-in reload shows synced sessions from the on-device copy and keeps edits made while reconnecting
+- [x] Concurrent edits to the same session are merged per expense/conversion
 
 ## Regression Automation
 - [x] Playwright configured
 - [x] Static test web server configured
 - [x] Chromium project configured
 - [x] CI workflow configured (GitHub Actions)
-- [x] Latest local regression run: `3 passed` on March 30, 2026
+- [x] Latest local regression run: `27 passed` on December 21, 2026
 
 ## Non-Functional Checks
 - [x] Responsive behavior for common viewport sizes
