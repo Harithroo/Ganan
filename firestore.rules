@@ -42,6 +42,34 @@ service cloud.firestore {
           || (!('ownerId' in resource.data) && request.auth.uid in resource.data.memberIds));
     }
 
+    // View-only links. shareKeys/{token} privately records which session a token belongs
+    // to; only that session's members can read or manage it. shares/{token} is the public,
+    // read-only copy that anyone with the link can open without signing in. It holds only
+    // what the session shows (name and data), never the session id or member ids, so a view
+    // link can't be turned into an invite link.
+    match /shareKeys/{token} {
+      allow get: if isSignedIn() && isSessionMember(resource.data.sessionId);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && request.resource.data.keys().hasOnly(['sessionId'])
+        && request.resource.data.sessionId is string
+        && isSessionMember(request.resource.data.sessionId);
+      allow update: if false;
+      allow delete: if isSignedIn() && isSessionMember(resource.data.sessionId);
+    }
+
+    match /shares/{token} {
+      allow get: if true;
+      allow list: if false;
+      // getAfter: the shareKeys doc may be created in the same batch as this one.
+      allow create, update: if isSignedIn()
+        && request.resource.data.keys().hasOnly(['name', 'data', 'signature', 'updatedAt'])
+        && existsAfter(/databases/$(database)/documents/shareKeys/$(token))
+        && isSessionMember(getAfter(/databases/$(database)/documents/shareKeys/$(token)).data.sessionId);
+      allow delete: if isSignedIn()
+        && isSessionMember(get(/databases/$(database)/documents/shareKeys/$(token)).data.sessionId);
+    }
+
     match /people/{personId} {
       allow read, write: if isSignedIn()
         && isSessionMember(resource.data.sessionId);

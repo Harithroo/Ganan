@@ -35,6 +35,7 @@
 - If Firebase is configured, sign in from Home.
 - Sessions can sync to Firestore.
 - Invite links are available for signed-in sessions.
+- To let someone just look (no account, no editing), create a view-only link under Sessions > Invite friends. Turning it off stops it working; creating a new one gives a new link.
 
 ## Regression Tests
 Install:

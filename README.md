@@ -8,6 +8,7 @@ Ganan is a client-side group expense splitter with session management, optional 
 - Track expenses with payer, beneficiaries, currency, and optional FX handling
 - Track currency conversions and conversion-funded expenses
 - View balances and settlements (optimized or collector mode), and share a settle-up summary
+- Share a session read-only with a view-only link: anyone with it sees the expenses, balances, settlements and people without creating an account
 - Mobile-first UI: bottom tab bar, one-handed expense entry, light/dark themes, back-button navigation
 - Works as a PWA with service worker caching
 - Includes Playwright regression tests and GitHub Actions CI
@@ -53,6 +54,7 @@ npm run test:regression:ui
 - Cloud sync features require valid Firebase configuration.
 - Data is session-scoped; local and remote active session IDs are tracked separately.
 - `firestore.rules` is not deployed automatically. After changing it, publish it from the Firebase Console (Firestore > Rules) or with `firebase deploy --only firestore:rules`.
+- View-only links need the `shares` and `shareKeys` rules in `firestore.rules` to be published; until then, creating a link fails with a message saying so.
 
 ## Documentation
 - `QUICKSTART.md` - User workflow and setup

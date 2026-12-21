@@ -39,6 +39,41 @@ test('new expenses are split between everyone by default and survive a re-render
   await expect(page.locator('#amountInput')).toHaveValue('90');
 });
 
+test('re-renders (e.g. sync updates) leave the open payer dropdown alone unless the people change', async ({ page }) => {
+  await page.locator('button[data-page="people"]').click();
+  for (const name of ['Alice', 'Bob']) {
+    await page.fill('#personInput', name);
+    await page.click('#addPersonBtn');
+  }
+
+  await page.locator('button[data-page="add-expense"]').click();
+  await page.selectOption('#payerSelect', 'Bob');
+  await page.locator('.beneficiary-checkbox[value="Alice"]').setChecked(false);
+
+  // Rebuilding the <option>s of an open select closes its picker on phones.
+  const optionsSurvive = await page.evaluate(() => {
+    const app = window.__gananApp;
+    const select = app.elements.payerSelect;
+    const before = Array.from(select.options);
+    const chipsBefore = Array.from(app.elements.beneficiariesContainer.querySelectorAll('.beneficiary-checkbox'));
+    app.render();
+    app.render();
+    const after = Array.from(select.options);
+    const chipsAfter = Array.from(app.elements.beneficiariesContainer.querySelectorAll('.beneficiary-checkbox'));
+    return before.length === after.length && before.every((option, i) => option === after[i]) && chipsBefore.every((chip, i) => chip === chipsAfter[i]);
+  });
+  expect(optionsSurvive).toBe(true);
+  await expect(page.locator('#payerSelect')).toHaveValue('Bob');
+  await expect(page.locator('.beneficiary-checkbox[value="Alice"]')).not.toBeChecked();
+
+  // A new person does rebuild the options, keeping the current choices.
+  await page.evaluate(() => window.__gananApp.addPerson('Charlie'));
+  await expect(page.locator('#payerSelect option')).toHaveCount(4);
+  await expect(page.locator('#payerSelect')).toHaveValue('Bob');
+  await expect(page.locator('.beneficiary-checkbox[value="Alice"]')).not.toBeChecked();
+  await expect(page.locator('.beneficiary-checkbox[value="Charlie"]')).toBeChecked();
+});
+
 test('editing an expense updates the right one even after the list order changes', async ({ page }) => {
   await page.locator('button[data-page="people"]').click();
   for (const name of ['Alice', 'Bob']) {
