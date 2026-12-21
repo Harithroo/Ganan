@@ -231,3 +231,43 @@ test('an empty offline-cache result does not create an extra session', async ({ 
   expect(sessionWrites).toBe(0);
   expect((await storedSession(page)).name).toBe('Synced trip');
 });
+
+test('a reorder and a concurrent change on another device are both kept', async ({ page }) => {
+  await openSignedIn(page, {
+    store: {
+      'sessions/sess_1': sessionDoc({
+        expenses: [
+          expense('e1', 'Alice', 10, ['Alice', 'Bob'], 'Breakfast', 1),
+          expense('e2', 'Alice', 20, ['Alice', 'Bob'], 'Lunch', 2),
+          expense('e3', 'Alice', 30, ['Alice', 'Bob'], 'Dinner', 3)
+        ]
+      })
+    }
+  });
+  await expect(page.locator('#storageModeBadge')).toHaveText('Synced');
+  const storedIds = async () => (await storedSession(page)).data.expenses.map((item) => item.id);
+  const localIds = () => page.evaluate(() => window.__gananApp.expenses.map((item) => item.id));
+
+  // Local reorder pending while a collaborator adds an expense: our order stays, theirs is added on top.
+  await page.evaluate(() => {
+    window.__gananApp.moveExpenseInDisplayOrder('e1', 0);
+    const stored = window.__fakeFirebase.store['sessions/sess_1'];
+    window.__fakeFirebase.remoteSet('sessions/sess_1', {
+      updatedAt: 2,
+      data: { expenses: stored.data.expenses.concat([{ id: 'e4', payer: 'Bob', amount: 5, original: { amount: 5, currency: 'LKR' }, for: ['Bob'], description: 'Snack', createdAt: 4 }]) }
+    });
+  });
+  await expect.poll(storedIds).toEqual(['e2', 'e3', 'e1', 'e4']);
+  expect(await localIds()).toEqual(['e2', 'e3', 'e1', 'e4']);
+
+  // A collaborator reorders while we have an unrelated edit pending: their order stays, our edit too.
+  await page.evaluate(() => {
+    window.__gananApp.addPerson('Carol');
+    const stored = window.__fakeFirebase.store['sessions/sess_1'];
+    const byId = Object.fromEntries(stored.data.expenses.map((item) => [item.id, item]));
+    window.__fakeFirebase.remoteSet('sessions/sess_1', { updatedAt: 3, data: { expenses: ['e4', 'e3', 'e2', 'e1'].map((id) => byId[id]) } });
+  });
+  await expect.poll(async () => (await storedSession(page)).data.people).toEqual(['Alice', 'Bob', 'Carol']);
+  expect(await storedIds()).toEqual(['e4', 'e3', 'e2', 'e1']);
+  expect(await localIds()).toEqual(['e4', 'e3', 'e2', 'e1']);
+});

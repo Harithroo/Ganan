@@ -152,6 +152,7 @@ function showPage(pageId, { push = true } = {}) {
     if (moreBtn) moreBtn.classList.toggle('active', MORE_PAGES.has(target));
 
     closeMenu();
+    if (typeof app !== 'undefined') app.closeSessionMenu();
 
     if (push && changed) {
         try {
@@ -189,6 +190,7 @@ function openMenu() {
     const backdrop = document.getElementById('moreBackdrop');
     const moreBtn = document.getElementById('moreBtn');
     if (!sheet) return;
+    if (typeof app !== 'undefined') app.closeSessionMenu();
     sheet.classList.add('open');
     if (backdrop) backdrop.hidden = false;
     if (moreBtn) moreBtn.setAttribute('aria-expanded', 'true');
@@ -341,6 +343,8 @@ const app = {
     mirrorSyncChain: Promise.resolve(),
     mirrorReconciledSessions: new Set(),
     lastRemoteCacheSerialized: '',
+    expenseDrag: null,
+    expenseListRenderPending: false,
     expenseSearch: '',
     sessions: [],
     activeSessionId: null,
@@ -448,6 +452,8 @@ const app = {
             forgotPasswordBtn: document.getElementById('forgotPasswordBtn'),
             accountAvatar: document.getElementById('accountAvatar'),
             authAvatar: document.getElementById('authAvatar'),
+            sessionChip: document.getElementById('sessionChip'),
+            sessionMenu: document.getElementById('sessionMenu'),
             sessionChipName: document.getElementById('sessionChipName'),
             homeTitle: document.getElementById('homeTitle'),
             statSettlements: document.getElementById('statSettlements'),
@@ -1481,30 +1487,48 @@ const app = {
 
         const mergeById = (baseItems, localItems, remoteItems) => {
             const toMap = (items) => new Map(list(items).filter((item) => item?.id).map((item) => [item.id, item]));
+            const idsOf = (items) => list(items).filter((item) => item?.id).map((item) => item.id);
             const baseMap = toMap(baseItems);
             const localMap = toMap(localItems);
             const remoteMap = toMap(remoteItems);
-            const merged = [];
 
-            list(localItems).forEach((item) => {
-                if (!item?.id) return;
-                const baseItem = baseMap.get(item.id);
-                if (!baseItem || sig(item) !== sig(baseItem)) {
+            // Which copy of an item to keep, or null to leave it out.
+            const pick = (id) => {
+                const baseItem = baseMap.get(id);
+                const localItem = localMap.get(id);
+                if (localItem) {
                     // Added or edited here.
-                    merged.push(item);
-                } else if (remoteMap.has(item.id)) {
-                    // Untouched here: take the server's (possibly updated) copy.
-                    merged.push(remoteMap.get(item.id));
+                    if (!baseItem || sig(localItem) !== sig(baseItem)) return localItem;
+                    // Untouched here: the server's (possibly updated) copy, unless deleted there.
+                    return remoteMap.get(id) || null;
                 }
-                // Otherwise it was deleted remotely.
-            });
+                // Deleted here, or added remotely.
+                return baseItem ? null : remoteMap.get(id) || null;
+            };
 
-            list(remoteItems).forEach((item) => {
-                if (!item?.id || baseMap.has(item.id) || localMap.has(item.id)) return;
-                // Added remotely.
-                merged.push(item);
-            });
+            // Items keep the order of whichever side rearranged them (expenses can be reordered):
+            // the local order if it differs from the base, otherwise the server's. Items only the
+            // other side has go after them.
+            const sameOrder = (a, b) => {
+                const inA = new Set(a);
+                const inB = new Set(b);
+                const sharedA = a.filter((id) => inB.has(id));
+                const sharedB = b.filter((id) => inA.has(id));
+                return sharedA.length === sharedB.length && sharedA.every((id, index) => id === sharedB[index]);
+            };
+            const localIds = idsOf(localItems);
+            const remoteIds = idsOf(remoteItems);
+            const localReordered = !sameOrder(idsOf(baseItems), localIds);
+            const ordered = localReordered ? [...localIds, ...remoteIds] : [...remoteIds, ...localIds];
 
+            const merged = [];
+            const seen = new Set();
+            ordered.forEach((id) => {
+                if (seen.has(id)) return;
+                seen.add(id);
+                const item = pick(id);
+                if (item) merged.push(item);
+            });
             return merged;
         };
 
@@ -2954,7 +2978,7 @@ const app = {
 
         if (homeRecentCard && homeRecentList) {
             homeRecentCard.hidden = !hasExpenses;
-            const recent = this.getExpensesNewestFirst().slice(0, 3);
+            const recent = this.getExpensesInDisplayOrder().slice(0, 3);
             homeRecentList.innerHTML = `<div class="mini-list">${recent.map((expense) => this.expenseCardHtml(expense, { actions: false })).join('')}</div>`;
         }
     },
@@ -2969,6 +2993,8 @@ const app = {
                 ? 'Synced: these sessions live in your account. Sessions saved on this device stay separate until you upload them from Account.'
                 : 'Saved on this device only. Sign in to sync and share sessions.';
         }
+
+        if (this.isSessionMenuOpen()) this.renderSessionMenu();
 
         const sessionOptions = this.sessions.map((session) => [String(session.id), String(session.name || 'Session')]);
         this.setSelectOptions(select, sessionOptions.length > 0 ? sessionOptions : [['', 'No sessions']]);
@@ -3564,14 +3590,241 @@ const app = {
             .join('');
     },
 
-    getExpensesNewestFirst() {
-        return this.expenses
-            .map((expense, index) => ({ expense, index }))
-            .sort((a, b) => (b.expense.createdAt || 0) - (a.expense.createdAt || 0) || b.index - a.index)
-            .map(({ expense }) => expense);
+    /**
+     * Expenses in the order they're listed: the reverse of the stored array, so a newly added
+     * expense appears at the top. The stored order is what the user arranges by dragging.
+     */
+    getExpensesInDisplayOrder() {
+        return this.expenses.slice().reverse();
     },
 
-    expenseCardHtml(expense, { actions = true } = {}) {
+    /** Move an expense to a position in the displayed list. Returns true if the order changed. */
+    moveExpenseInDisplayOrder(expenseId, toIndex) {
+        const display = this.getExpensesInDisplayOrder();
+        const from = display.findIndex((expense) => expense.id === expenseId);
+        if (from === -1) return false;
+        const target = Math.max(0, Math.min(display.length - 1, Number(toIndex) || 0));
+        if (target === from) return false;
+        const [moved] = display.splice(from, 1);
+        display.splice(target, 0, moved);
+        this.expenses = display.reverse();
+        this.render();
+        return true;
+    },
+    /** Drag-to-reorder for the expense list (pointer events, so it works with touch and mouse). */
+    initExpenseReorder() {
+        const container = this.elements.expenseListContainer;
+        if (!container) return;
+
+        container.addEventListener('pointerdown', (event) => {
+            const handle = event.target.closest('[data-drag-handle]');
+            if (!handle || this.expenseDrag) return;
+            if (event.pointerType === 'mouse' && event.button !== 0) return;
+            const card = handle.closest('.expense-card');
+            const cards = Array.from(container.querySelectorAll('.expense-card'));
+            if (!card || cards.length < 2) return;
+
+            event.preventDefault();
+            try {
+                handle.setPointerCapture(event.pointerId);
+            } catch {
+                // ignore
+            }
+
+            const rects = cards.map((item) => item.getBoundingClientRect());
+            const startIndex = cards.indexOf(card);
+            const neighbour = rects[startIndex + 1] || rects[startIndex - 1];
+            const gap = neighbour
+                ? Math.max(0, neighbour.top > rects[startIndex].top ? neighbour.top - rects[startIndex].bottom : rects[startIndex].top - neighbour.bottom)
+                : 0;
+
+            const drag = {
+                pointerId: event.pointerId,
+                handle,
+                card,
+                cards,
+                startIndex,
+                targetIndex: startIndex,
+                slot: rects[startIndex].height + gap,
+                centers: rects.map((rect) => rect.top + window.scrollY + rect.height / 2),
+                startPageY: event.clientY + window.scrollY,
+                clientY: event.clientY,
+                scrollFrame: null
+            };
+            this.expenseDrag = drag;
+            card.classList.add('dragging');
+            container.classList.add('is-reordering');
+
+            const update = () => {
+                const pageY = drag.clientY + window.scrollY;
+                const dy = pageY - drag.startPageY;
+                drag.card.style.transform = `translateY(${dy}px)`;
+                const draggedCenter = drag.centers[drag.startIndex] + dy;
+                let target = 0;
+                drag.centers.forEach((center, index) => {
+                    if (index !== drag.startIndex && center < draggedCenter) target += 1;
+                });
+                drag.targetIndex = target;
+                drag.cards.forEach((item, index) => {
+                    if (index === drag.startIndex) return;
+                    let shift = 0;
+                    if (drag.startIndex < index && index <= target) shift = -drag.slot;
+                    else if (target <= index && index < drag.startIndex) shift = drag.slot;
+                    item.style.transform = shift ? `translateY(${shift}px)` : '';
+                });
+            };
+
+            // Scroll the page while the card is held near the top or bottom edge.
+            const autoScroll = () => {
+                drag.scrollFrame = null;
+                if (this.expenseDrag !== drag) return;
+                const topbar = document.querySelector('.topbar')?.getBoundingClientRect();
+                const tabbar = document.getElementById('appNav')?.getBoundingClientRect();
+                const topEdge = (topbar ? topbar.bottom : 0) + 48;
+                const tabbarAtBottom = tabbar && tabbar.top > window.innerHeight / 2;
+                const bottomEdge = (tabbarAtBottom ? tabbar.top : window.innerHeight) - 48;
+                let step = 0;
+                if (drag.clientY < topEdge) step = -Math.min(18, Math.ceil((topEdge - drag.clientY) / 3));
+                else if (drag.clientY > bottomEdge) step = Math.min(18, Math.ceil((drag.clientY - bottomEdge) / 3));
+                if (step !== 0) {
+                    const before = window.scrollY;
+                    window.scrollBy(0, step);
+                    if (window.scrollY !== before) update();
+                }
+                drag.scrollFrame = requestAnimationFrame(autoScroll);
+            };
+
+            const onMove = (moveEvent) => {
+                if (moveEvent.pointerId !== drag.pointerId) return;
+                moveEvent.preventDefault();
+                drag.clientY = moveEvent.clientY;
+                update();
+                if (!drag.scrollFrame) drag.scrollFrame = requestAnimationFrame(autoScroll);
+            };
+
+            const finish = (commit) => {
+                if (this.expenseDrag !== drag) return;
+                handle.removeEventListener('pointermove', onMove);
+                handle.removeEventListener('pointerup', onUp);
+                handle.removeEventListener('pointercancel', onCancel);
+                handle.removeEventListener('lostpointercapture', onCancel);
+                if (drag.scrollFrame) cancelAnimationFrame(drag.scrollFrame);
+                drag.cards.forEach((item) => {
+                    item.style.transform = '';
+                });
+                card.classList.remove('dragging');
+                container.classList.remove('is-reordering');
+                this.expenseDrag = null;
+
+                const moved = commit && drag.targetIndex !== drag.startIndex && this.moveExpenseInDisplayOrder(card.dataset.expenseId, drag.targetIndex);
+                if (!moved && this.expenseListRenderPending) this.renderExpenseList();
+                if (moved) this.focusExpenseDragHandle(card.dataset.expenseId);
+            };
+            const onUp = (upEvent) => {
+                if (upEvent.pointerId === drag.pointerId) finish(true);
+            };
+            const onCancel = () => finish(false);
+
+            handle.addEventListener('pointermove', onMove);
+            handle.addEventListener('pointerup', onUp);
+            handle.addEventListener('pointercancel', onCancel);
+            handle.addEventListener('lostpointercapture', onCancel);
+        });
+
+        // Keyboard reordering: focus a handle and press the up/down arrow keys.
+        container.addEventListener('keydown', (event) => {
+            const handle = event.target.closest('[data-drag-handle]');
+            if (!handle || this.expenseDrag) return;
+            if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+            event.preventDefault();
+            const expenseId = handle.closest('.expense-card')?.dataset.expenseId;
+            const display = this.getExpensesInDisplayOrder();
+            const index = display.findIndex((expense) => expense.id === expenseId);
+            if (index === -1) return;
+            if (this.moveExpenseInDisplayOrder(expenseId, index + (event.key === 'ArrowUp' ? -1 : 1))) {
+                this.focusExpenseDragHandle(expenseId);
+            }
+        });
+    },
+
+    focusExpenseDragHandle(expenseId) {
+        const cards = this.elements.expenseListContainer?.querySelectorAll('.expense-card') || [];
+        const card = Array.from(cards).find((item) => item.dataset.expenseId === expenseId);
+        card?.querySelector('[data-drag-handle]')?.focus({ preventScroll: true });
+    },
+
+    /** The top-bar session switcher. */
+    renderSessionMenu() {
+        const menu = this.elements.sessionMenu;
+        if (!menu) return;
+        const items = this.sessions.map((session) => [String(session.id), String(session.name || 'Session')]);
+        const key = JSON.stringify([items, this.activeSessionId]);
+        if (menu.dataset.key === key) return;
+        menu.dataset.key = key;
+        menu.innerHTML = `
+            <p class="session-menu-label" aria-hidden="true">Sessions</p>
+            ${items
+                .map(([id, name]) => {
+                    const active = id === this.activeSessionId;
+                    return `<button type="button" class="session-menu-item${active ? ' active' : ''}" role="menuitemradio" aria-checked="${active}" data-session-id="${this.escape(id)}"><span class="session-menu-name">${this.escape(name)}</span>${
+                        active ? '<svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>' : ''
+                    }</button>`;
+                })
+                .join('')}
+            <div class="session-menu-divider" role="separator"></div>
+            <button type="button" class="session-menu-item" role="menuitem" data-session-action="new"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg><span>New session</span></button>
+            <button type="button" class="session-menu-item" role="menuitem" data-session-action="manage"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span>Manage sessions</span></button>
+        `;
+    },
+
+    isSessionMenuOpen() {
+        return !!this.elements.sessionMenu && !this.elements.sessionMenu.hidden;
+    },
+
+    openSessionMenu() {
+        const menu = this.elements.sessionMenu;
+        const chip = this.elements.sessionChip;
+        if (!menu || !chip) return;
+        closeMenu();
+        this.renderSessionMenu();
+        menu.hidden = false;
+        chip.setAttribute('aria-expanded', 'true');
+
+        // Line the menu up under the chip, kept inside the top bar.
+        const bar = chip.offsetParent;
+        const maxLeft = (bar ? bar.clientWidth : window.innerWidth) - menu.offsetWidth - 12;
+        menu.style.left = `${Math.max(12, Math.min(chip.offsetLeft, maxLeft))}px`;
+
+        const current = menu.querySelector('.session-menu-item.active') || menu.querySelector('.session-menu-item');
+        current?.focus({ preventScroll: true });
+    },
+
+    closeSessionMenu({ focusChip = false } = {}) {
+        const menu = this.elements.sessionMenu;
+        if (!menu || menu.hidden) return;
+        menu.hidden = true;
+        this.elements.sessionChip?.setAttribute('aria-expanded', 'false');
+        if (focusChip) this.elements.sessionChip?.focus({ preventScroll: true });
+    },
+
+    toggleSessionMenu() {
+        if (this.isSessionMenuOpen()) {
+            this.closeSessionMenu();
+        } else {
+            this.openSessionMenu();
+        }
+    },
+
+    /** Switch sessions from the menu (or anywhere), with a confirmation toast. */
+    switchSessionFromUi(sessionId) {
+        if (!sessionId || sessionId === this.activeSessionId) return;
+        this.setActiveSession(sessionId);
+        const name = this.getActiveSession()?.name;
+        if (name && this.activeSessionId === sessionId) toast(`Switched to "${name}".`);
+    },
+
+
+    expenseCardHtml(expense, { actions = true, sortable = false } = {}) {
         const original = this.getExpenseOriginal(expense);
         const base = Number(expense.amount) || 0;
         const isForeign = normalizeCurrency(original.currency) !== BASE_CURRENCY;
@@ -3593,7 +3846,12 @@ const app = {
         }
 
         return `
-            <article class="expense-card" data-expense-id="${this.escape(expense.id)}">
+            <article class="expense-card${sortable ? ' is-sortable' : ''}" data-expense-id="${this.escape(expense.id)}">
+                ${
+                    sortable
+                        ? `<button class="drag-handle" type="button" data-drag-handle aria-label="Reorder ${this.escape(expense.description)}. Drag, or use the up and down arrow keys." title="Drag to reorder"><svg class="icon" aria-hidden="true"><use href="#i-grip"/></svg></button>`
+                        : ''
+                }
                 ${this.avatarHtml(expense.payer)}
                 <div class="expense-main">
                     <div class="expense-title">${this.escape(expense.description)}</div>
@@ -3654,6 +3912,12 @@ const app = {
 
     renderExpenseList() {
         const container = this.elements.expenseListContainer;
+        if (this.expenseDrag) {
+            // Don't pull the list out from under a drag; render once it's dropped.
+            this.expenseListRenderPending = true;
+            return;
+        }
+        this.expenseListRenderPending = false;
         if (this.elements.expenseSearchWrap) this.elements.expenseSearchWrap.hidden = this.expenses.length < 5;
 
         if (this.expenses.length === 0) {
@@ -3670,7 +3934,7 @@ const app = {
         }
 
         const query = this.expenseSearch.trim().toLowerCase();
-        const visible = this.getExpensesNewestFirst().filter((expense) => {
+        const visible = this.getExpensesInDisplayOrder().filter((expense) => {
             if (!query) return true;
             return [expense.description, expense.payer, ...expense.for].some((value) => String(value).toLowerCase().includes(query));
         });
@@ -3686,7 +3950,7 @@ const app = {
             summary +
             (visible.length === 0
                 ? '<p class="empty-message">No expenses match your search</p>'
-                : visible.map((expense) => this.expenseCardHtml(expense)).join(''));
+                : visible.map((expense) => this.expenseCardHtml(expense, { sortable: !query && this.expenses.length > 1 })).join(''));
     },
 
     editExpense(expenseId) {
@@ -3949,17 +4213,63 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     window.addEventListener('popstate', (event) => {
+        app.closeSessionMenu();
         if (app.invitePersonModalResolver) {
             app.closeInvitePersonModal(null);
         }
         showPage(event.state?.page || getPageFromHash() || 'home', { push: false });
     });
 
+    // --- Top-bar session switcher ------------------------------------------
+    app.elements.sessionChip?.addEventListener('click', () => app.toggleSessionMenu());
+
+    app.elements.sessionMenu?.addEventListener('click', (event) => {
+        const item = event.target.closest('.session-menu-item');
+        if (!item) return;
+        const sessionId = item.getAttribute('data-session-id');
+        const action = item.getAttribute('data-session-action');
+        app.closeSessionMenu();
+        if (sessionId) {
+            app.switchSessionFromUi(sessionId);
+            return;
+        }
+        if (action === 'manage' || action === 'new') {
+            showPage('sessions');
+            if (action === 'new') app.elements.newSessionNameInput?.focus();
+        }
+    });
+
+    app.elements.sessionMenu?.addEventListener('keydown', (event) => {
+        const items = Array.from(app.elements.sessionMenu.querySelectorAll('.session-menu-item'));
+        const index = items.indexOf(document.activeElement);
+        let next = null;
+        if (event.key === 'ArrowDown') next = items[(index + 1) % items.length];
+        else if (event.key === 'ArrowUp') next = items[(index - 1 + items.length) % items.length];
+        else if (event.key === 'Home') next = items[0];
+        else if (event.key === 'End') next = items[items.length - 1];
+        else if (event.key === 'Tab') app.closeSessionMenu();
+        if (next) {
+            event.preventDefault();
+            next.focus();
+        }
+    });
+
+    // Close the switcher on a tap/click outside it, or with Escape.
+    document.addEventListener('pointerdown', (event) => {
+        if (!app.isSessionMenuOpen()) return;
+        if (app.elements.sessionMenu.contains(event.target) || app.elements.sessionChip.contains(event.target)) return;
+        app.closeSessionMenu();
+    });
+    document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && app.isSessionMenuOpen()) {
+            event.preventDefault();
+            app.closeSessionMenu({ focusChip: true });
+        }
+    });
+
     // --- Sessions -----------------------------------------------------------
     app.elements.sessionSelect.addEventListener('change', (event) => {
-        app.setActiveSession(event.target.value);
-        const name = app.getActiveSession()?.name;
-        if (name) toast(`Switched to "${name}".`);
+        app.switchSessionFromUi(event.target.value);
     });
 
     app.elements.createSessionBtn.addEventListener('click', async () => {
@@ -4202,6 +4512,8 @@ document.addEventListener('DOMContentLoaded', () => {
             app.deleteExpense(expenseId);
         }
     });
+
+    app.initExpenseReorder();
 
     app.elements.expenseSearchInput?.addEventListener('input', (event) => {
         app.expenseSearch = event.target.value || '';

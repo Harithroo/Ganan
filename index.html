@@ -43,6 +43,7 @@
             <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
             <symbol id="i-logout" viewBox="0 0 24 24"><path d="M14 4h5v16h-5M10 8l-4 4 4 4M6 12h11"/></symbol>
             <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M4 20h16"/></symbol>
+            <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.4" fill="currentColor" stroke="none"/></symbol>
             <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7"/></symbol>
         </defs>
     </svg>
@@ -52,11 +53,12 @@
             <span class="brand-mark" aria-hidden="true">G</span>
             <span class="brand-name">Ganan</span>
         </button>
-        <button class="session-chip" id="sessionChip" data-goto="sessions" type="button" aria-label="Switch session">
+        <button class="session-chip" id="sessionChip" type="button" aria-label="Switch session" aria-haspopup="menu" aria-expanded="false" aria-controls="sessionMenu">
             <svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>
             <span id="sessionChipName" class="session-chip-name">Default</span>
-            <svg class="icon icon-sm" aria-hidden="true"><use href="#i-down"/></svg>
+            <svg class="icon icon-sm session-chip-caret" aria-hidden="true"><use href="#i-down"/></svg>
         </button>
+        <div class="session-menu" id="sessionMenu" role="menu" aria-label="Switch session" hidden></div>
         <div class="topbar-right">
             <span id="storageModeBadge" class="mode-badge mode-badge-local" aria-live="polite">Local</span>
             <button class="avatar-btn" id="accountBtn" data-goto="account" type="button" aria-label="Account">
